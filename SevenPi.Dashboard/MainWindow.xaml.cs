@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Drawing;
 using System.Windows;
 using System.Windows.Threading;
@@ -23,11 +23,14 @@ public partial class MainWindow : Window
     private readonly IReportsService _reportsService;
     private readonly UsbDriveMonitorService _usbDriveMonitor;
     private readonly UsbDriveAlertService _usbDriveAlertService;
+    private readonly DashboardUpdateService _updateService;
     private readonly DispatcherTimer _activityReminderTimer;
+    private readonly DispatcherTimer _updateCheckTimer;
     private readonly Forms.NotifyIcon _notifyIcon;
     private ActiveWorkWindow? _activeWorkWindow;
     private DashboardToastWindow? _toastWindow;
     private bool _allowExit;
+    private bool _updateInProgress;
     private bool _hasActiveWorkSession;
     private bool _trayNoticeShown;
 
@@ -45,6 +48,7 @@ public partial class MainWindow : Window
         _reportsService = new MySqlReportsService(connections);
         _usbDriveMonitor = new UsbDriveMonitorService();
         _usbDriveAlertService = new UsbDriveAlertService(settings);
+        _updateService = new DashboardUpdateService(settings);
         _usbDriveMonitor.DriveArrived += UsbDriveMonitor_DriveArrived;
         _usbDriveMonitor.DriveRemoved += UsbDriveMonitor_DriveRemoved;
         _viewModel = new MainViewModel(
@@ -55,6 +59,8 @@ public partial class MainWindow : Window
 
         _activityReminderTimer = new DispatcherTimer { Interval = ActivityReminderDelay };
         _activityReminderTimer.Tick += ActivityReminderTimer_Tick;
+        _updateCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(settings.UpdateCheckMinutes) };
+        _updateCheckTimer.Tick += UpdateCheckTimer_Tick;
         _notifyIcon = CreateNotifyIcon();
 
         SourceInitialized += MainWindow_SourceInitialized;
@@ -63,6 +69,8 @@ public partial class MainWindow : Window
         Closed += MainWindow_Closed;
 
         LoadRememberedLogin();
+        _updateCheckTimer.Start();
+        Loaded += async (_, _) => await CheckForUpdatesAsync();
     }
 
     private void LoadRememberedLogin()
@@ -311,6 +319,61 @@ public partial class MainWindow : Window
         StartWork();
     }
 
+    private async void UpdateCheckTimer_Tick(object? sender, EventArgs e)
+    {
+        await CheckForUpdatesAsync();
+    }
+
+    private async Task CheckForUpdatesAsync()
+    {
+        if (_updateInProgress)
+        {
+            return;
+        }
+
+        try
+        {
+            var update = await Task.Run(_updateService.CheckForUpdate);
+            if (update.IsAvailable)
+            {
+                BeginApplicationUpdate(update);
+            }
+        }
+        catch
+        {
+            // Update checks should stay quiet when the server path is unavailable.
+        }
+    }
+
+    private void BeginApplicationUpdate(UpdateCheckResult update)
+    {
+        if (_updateInProgress)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateInProgress = true;
+            _updateCheckTimer.Stop();
+            _activityReminderTimer.Stop();
+            ShowToast("Updating 7Pi Dashboard", $"Installing version {update.ServerVersion} and restarting.", ToastTone.Success);
+            CloseActiveWorkWindow(true);
+            _hasActiveWorkSession = false;
+            _updateService.LaunchUpdater(update);
+            _allowExit = true;
+            CloseToast();
+            _notifyIcon.Visible = false;
+            Close();
+            System.Windows.Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            _updateInProgress = false;
+            _updateCheckTimer.Start();
+            System.Windows.MessageBox.Show("The update could not be started: " + ex.Message, "7Pi Dashboard Update", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
     private Forms.NotifyIcon CreateNotifyIcon()
     {
         var notifyIcon = new Forms.NotifyIcon
@@ -403,6 +466,7 @@ public partial class MainWindow : Window
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _activityReminderTimer.Stop();
+        _updateCheckTimer.Stop();
         CloseActiveWorkWindow(false);
         CloseToast();
         _notifyIcon.Visible = false;
@@ -461,6 +525,7 @@ public partial class MainWindow : Window
     {
         _allowExit = true;
         _activityReminderTimer.Stop();
+        _updateCheckTimer.Stop();
         CloseActiveWorkWindow(false);
         CloseToast();
         _notifyIcon.Visible = false;
@@ -468,6 +533,9 @@ public partial class MainWindow : Window
         System.Windows.Application.Current.Shutdown();
     }
 }
+
+
+
 
 
 

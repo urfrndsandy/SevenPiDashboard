@@ -8,6 +8,8 @@ public sealed partial class DatabaseSettings
     public string Calendar { get; init; } = ReadSetting("SEVENPI_CALENDAR", LocalDefaults.Calendar);
     public string SevenProcess { get; init; } = ReadSetting("SEVENPI_SEVENPROCESS", LocalDefaults.SevenProcess);
     public string EmailStorageRoot { get; init; } = ReadSetting("SEVENPI_EMAIL_STORAGE_ROOT", LocalDefaults.EmailStorageRoot);
+    public string UpdateSourceRoot { get; init; } = Environment.GetEnvironmentVariable("SEVENPI_UPDATE_SOURCE_ROOT") ?? @"\\10.10.1.5\Softwares\applications\SevenPiDashboard\Current";
+    public int UpdateCheckMinutes { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_UPDATE_CHECK_MINUTES"), out var updateMinutes) ? Math.Max(updateMinutes, 1) : 15;
 
     public string UsbAlertSmtpHost { get; init; } = Environment.GetEnvironmentVariable("SEVENPI_USB_SMTP_HOST") ?? string.Empty;
     public int UsbAlertSmtpPort { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_USB_SMTP_PORT"), out var port) ? port : 587;
@@ -36,3 +38,4 @@ public sealed partial class DatabaseSettings
 
     private sealed record LocalDatabaseDefaults(string? AesDataStore, string? Calendar, string? SevenProcess, string? EmailStorageRoot);
 }
+
