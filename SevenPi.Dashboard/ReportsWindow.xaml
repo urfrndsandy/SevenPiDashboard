@@ -1,0 +1,61 @@
+<Window x:Class="SevenPi.Dashboard.ReportsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Reports" Height="680" Width="1040" MinHeight="600" MinWidth="900" WindowStartupLocation="CenterOwner" Background="#F6F8FB">
+    <Window.Resources>
+        <SolidColorBrush x:Key="MutedBrush" Color="#667085" />
+        <SolidColorBrush x:Key="LineBrush" Color="#D8DEE8" />
+        <SolidColorBrush x:Key="BrandBrush" Color="#0F766E" />
+        <Style x:Key="PrimaryButton" TargetType="Button"><Setter Property="MinHeight" Value="36"/><Setter Property="Padding" Value="16,0"/><Setter Property="Background" Value="{StaticResource BrandBrush}"/><Setter Property="Foreground" Value="White"/><Setter Property="BorderThickness" Value="0"/><Setter Property="FontWeight" Value="SemiBold"/></Style>
+    </Window.Resources>
+    <Grid Margin="24">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <StackPanel Margin="0,0,0,18">
+            <TextBlock Text="REPORTS" Foreground="{StaticResource BrandBrush}" FontSize="12" FontWeight="Bold" />
+            <TextBlock Text="Operations reports" FontSize="28" FontWeight="Bold" />
+            <TextBlock Text="Daily hours, project hours, and team login activity." Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,0,0,14" LastChildFill="False">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <TextBlock Text="From" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" Margin="0,0,8,0" />
+                <DatePicker x:Name="StartDatePicker" Width="140" />
+                <TextBlock Text="To" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" Margin="14,0,8,0" />
+                <DatePicker x:Name="EndDatePicker" Width="140" />
+            </StackPanel>
+            <Button DockPanel.Dock="Right" Content="Refresh" Style="{StaticResource PrimaryButton}" Click="Refresh_Click" />
+        </DockPanel>
+        <TabControl Grid.Row="2">
+            <TabItem Header="Daily Hours">
+                <DataGrid x:Name="DailyHoursGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Employee ID" Binding="{Binding EmployeeId}" Width="120" />
+                        <DataGridTextColumn Header="Employee" Binding="{Binding EmployeeName}" Width="*" />
+                        <DataGridTextColumn Header="Hours" Binding="{Binding Hours}" Width="100" />
+                        <DataGridTextColumn Header="Live" Binding="{Binding LiveStatus}" Width="100" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+            <TabItem Header="Project Hours">
+                <DataGrid x:Name="ProjectHoursGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Project ID" Binding="{Binding ProjectId}" Width="130" />
+                        <DataGridTextColumn Header="Project" Binding="{Binding ProjectName}" Width="*" />
+                        <DataGridTextColumn Header="Hours" Binding="{Binding Hours}" Width="110" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+            <TabItem Header="Team Activity">
+                <DataGrid x:Name="TeamActivityGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Employee ID" Binding="{Binding EmployeeId}" Width="110" />
+                        <DataGridTextColumn Header="Employee" Binding="{Binding EmployeeName}" Width="*" />
+                        <DataGridTextColumn Header="Role" Binding="{Binding Role}" Width="130" />
+                        <DataGridTextColumn Header="Team" Binding="{Binding TeamPosition}" Width="90" />
+                        <DataGridTextColumn Header="Machine" Binding="{Binding MachineIp}" Width="130" />
+                        <DataGridTextColumn Header="Status" Binding="{Binding LoginStatus}" Width="120" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

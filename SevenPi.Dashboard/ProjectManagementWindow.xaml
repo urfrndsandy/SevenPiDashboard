@@ -1,0 +1,102 @@
+<Window x:Class="SevenPi.Dashboard.ProjectManagementWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Project Management" Height="720" Width="1120" MinHeight="640" MinWidth="980"
+        WindowStartupLocation="CenterOwner" Background="#F6F8FB">
+    <Window.Resources>
+        <SolidColorBrush x:Key="InkBrush" Color="#17202A" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#667085" />
+        <SolidColorBrush x:Key="LineBrush" Color="#D8DEE8" />
+        <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="BrandBrush" Color="#0F766E" />
+        <SolidColorBrush x:Key="BrandDarkBrush" Color="#115E59" />
+        <DropShadowEffect x:Key="PanelShadow" BlurRadius="20" ShadowDepth="2" Opacity="0.10" Color="#12263F" />
+
+        <Style x:Key="PanelStyle" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource PanelBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="20" />
+            <Setter Property="Effect" Value="{StaticResource PanelShadow}" />
+        </Style>
+
+        <Style x:Key="PrimaryButton" TargetType="Button">
+            <Setter Property="MinHeight" Value="38" />
+            <Setter Property="Padding" Value="16,0" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Background" Value="{StaticResource BrandBrush}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+
+        <Style x:Key="GhostButton" TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
+            <Setter Property="Background" Value="White" />
+            <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+        </Style>
+
+        <Style TargetType="TextBox">
+            <Setter Property="MinHeight" Value="38" />
+            <Setter Property="Padding" Value="9,7" />
+            <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Background" Value="White" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="28">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="20" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <DockPanel>
+            <StackPanel DockPanel.Dock="Left">
+                <TextBlock Text="PROJECT MANAGEMENT" Foreground="{StaticResource BrandDarkBrush}" FontWeight="Bold" FontSize="12" />
+                <TextBlock Text="Projects" FontSize="34" FontWeight="Bold" Margin="0,4,0,0" />
+                <TextBlock Text="Manage project lifecycle, clients, and future project tools from one place." Foreground="{StaticResource MutedBrush}" Margin="0,6,0,0" />
+            </StackPanel>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom">
+                <Button Content="Add Project" Style="{StaticResource PrimaryButton}" Width="116" Margin="0,0,8,0" Click="AddProject_Click" />
+                <Button Content="Add Client" Style="{StaticResource GhostButton}" Width="104" Margin="0,0,8,0" Click="AddClient_Click" />
+                <Button Content="Close" Style="{StaticResource GhostButton}" Width="88" Click="Close_Click" />
+            </StackPanel>
+        </DockPanel>
+
+        <Border Grid.Row="2" Style="{StaticResource PanelStyle}">
+            <DockPanel>
+                <Grid DockPanel.Dock="Top" Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBox x:Name="SearchBox" Width="300" Margin="0,0,10,0" TextChanged="SearchBox_TextChanged" />
+                        <CheckBox x:Name="ShowClosedBox" Content="Show closed" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" Checked="ShowClosedBox_Changed" Unchecked="ShowClosedBox_Changed" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <Button Content="Refresh" Style="{StaticResource GhostButton}" Width="92" Margin="0,0,8,0" Click="Refresh_Click" />
+                        <Button Content="Close Project" Style="{StaticResource GhostButton}" Width="124" Margin="0,0,8,0" Click="CloseProject_Click" />
+                        <Button Content="Make Active" Style="{StaticResource PrimaryButton}" Width="116" Click="ActivateProject_Click" />
+                    </StackPanel>
+                </Grid>
+
+                <TextBlock x:Name="StatusText" DockPanel.Dock="Bottom" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,12,0,0" />
+
+                <DataGrid x:Name="ProjectsGrid" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" GridLinesVisibility="None" HeadersVisibility="Column" RowHeight="38" AlternatingRowBackground="#F8FAFC" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Project ID" Binding="{Binding ProjectId}" Width="120" />
+                        <DataGridTextColumn Header="Project" Binding="{Binding ProjectName}" Width="2*" />
+                        <DataGridTextColumn Header="Client" Binding="{Binding ClientName}" Width="1.5*" />
+                        <DataGridTextColumn Header="Status" Binding="{Binding StatusText}" Width="90" />
+                        <DataGridTextColumn Header="Planning" Binding="{Binding AllocationStatus}" Width="120" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>
