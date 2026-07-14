@@ -2,6 +2,7 @@
 using System.Drawing;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using SevenPi.Dashboard.Models;
 using SevenPi.Dashboard.Services;
 using SevenPi.Dashboard.ViewModels;
@@ -31,6 +32,7 @@ public partial class MainWindow : Window
     private DashboardToastWindow? _toastWindow;
     private bool _allowExit;
     private bool _updateInProgress;
+    private bool _endOfDayReminderShown;
     private bool _hasActiveWorkSession;
     private bool _trayNoticeShown;
 
@@ -67,6 +69,7 @@ public partial class MainWindow : Window
         StateChanged += MainWindow_StateChanged;
         Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
+        SystemEvents.SessionEnding += SystemEvents_SessionEnding;
 
         LoadRememberedLogin();
         _updateCheckTimer.Start();
@@ -463,6 +466,53 @@ public partial class MainWindow : Window
         HideToTray(true);
     }
 
+    private void SystemEvents_SessionEnding(object sender, SessionEndingEventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_viewModel.CurrentUser == null)
+            {
+                return;
+            }
+
+            _allowExit = true;
+            _activityReminderTimer.Stop();
+            _updateCheckTimer.Stop();
+            CloseActiveWorkWindow(false);
+            ShowEndOfDayReminderIfNeeded();
+        });
+    }
+
+    private void ShowEndOfDayReminderIfNeeded()
+    {
+        if (_endOfDayReminderShown || _viewModel.CurrentUser == null)
+        {
+            return;
+        }
+
+        _endOfDayReminderShown = true;
+        try
+        {
+            var pendingTasks = _endOfDayService.LoadTasks(_viewModel.CurrentUser.EmployeeId);
+            if (pendingTasks.Count == 0)
+            {
+                return;
+            }
+
+            ShowMainWindow();
+            System.Windows.MessageBox.Show(
+                "Please review your pending end-of-day tasks before leaving.",
+                "End of Day Reminder",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            new EndOfDayWindow(_endOfDayService, _viewModel.CurrentUser) { Owner = this }.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show("Could not load end-of-day tasks: " + ex.Message, "End of Day Reminder", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _activityReminderTimer.Stop();
@@ -472,6 +522,7 @@ public partial class MainWindow : Window
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _usbDriveMonitor.Dispose();
+        SystemEvents.SessionEnding -= SystemEvents_SessionEnding;
     }
 
     private void HideToTray(bool showNotice)
@@ -527,12 +578,16 @@ public partial class MainWindow : Window
         _activityReminderTimer.Stop();
         _updateCheckTimer.Stop();
         CloseActiveWorkWindow(false);
+        ShowEndOfDayReminderIfNeeded();
         CloseToast();
         _notifyIcon.Visible = false;
         Close();
         System.Windows.Application.Current.Shutdown();
     }
 }
+
+
+
 
 
 
