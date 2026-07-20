@@ -1,8 +1,8 @@
-using System.Runtime.InteropServices;
-using System.Windows.Interop;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using SevenPi.Dashboard.Models;
 using SevenPi.Dashboard.Services;
@@ -16,20 +16,42 @@ public partial class ActiveWorkWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid powerSettingGuid, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
     private static readonly TimeSpan AutosaveInterval = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan VisibilityInterval = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan IdlePauseDelay = TimeSpan.FromMinutes(5);
     private static readonly IntPtr HwndTopmost = new(-1);
+    private static Guid ConsoleDisplayStateGuid = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
     private const int SwShownoactivate = 4;
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoMove = 0x0002;
     private const uint SwpNoActivate = 0x0010;
+    private const int WmPowerbroadcast = 0x0218;
+    private const int PbtPowerSettingChange = 0x8013;
+    private const uint DeviceNotifyWindowHandle = 0x00000000;
+    private const byte DisplayOff = 0;
+    private const byte DisplayOn = 1;
 
     private readonly IWorkService _workService;
     private readonly CurrentWorkSession _session;
     private readonly DispatcherTimer _displayTimer;
     private readonly DispatcherTimer _autosaveTimer;
     private readonly DispatcherTimer _visibilityTimer;
-    private readonly DateTime _startedAt = DateTime.Now;
+    private TimeSpan _activeElapsed;
+    private DateTime _activeSegmentStartedAt = DateTime.Now;
+    private IntPtr _powerNotificationHandle;
+    private HwndSource? _hwndSource;
+    private bool _isPaused;
+    private bool _isDisplayOff;
     private bool _allowClose;
 
     public ActiveWorkWindow(IWorkService workService, CurrentWorkSession session)
@@ -37,12 +59,17 @@ public partial class ActiveWorkWindow : Window
         InitializeComponent();
         _workService = workService;
         _session = session;
+        _activeElapsed = TimeSpan.FromHours(session.ExistingHours);
 
         ProjectText.Text = session.Project;
         ActivityText.Text = session.Activity;
 
         _displayTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        _displayTimer.Tick += (_, _) => RefreshElapsed();
+        _displayTimer.Tick += (_, _) =>
+        {
+            EvaluateIdleState();
+            RefreshElapsed();
+        };
 
         _autosaveTimer = new DispatcherTimer { Interval = AutosaveInterval };
         _autosaveTimer.Tick += (_, _) => SaveCurrentHours(true);
@@ -51,6 +78,7 @@ public partial class ActiveWorkWindow : Window
         _visibilityTimer.Tick += (_, _) => ShowTopMostWithoutFocus();
 
         Loaded += (_, _) => PositionBottomRight();
+        SourceInitialized += ActiveWorkWindow_SourceInitialized;
         Closing += ActiveWorkWindow_Closing;
     }
 
@@ -89,16 +117,111 @@ public partial class ActiveWorkWindow : Window
         Close();
     }
 
+    private void ActiveWorkWindow_SourceInitialized(object? sender, EventArgs e)
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        _hwndSource = HwndSource.FromHwnd(handle);
+        _hwndSource?.AddHook(WndProc);
+        if (handle != IntPtr.Zero)
+        {
+            _powerNotificationHandle = RegisterPowerSettingNotification(handle, ref ConsoleDisplayStateGuid, DeviceNotifyWindowHandle);
+        }
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmPowerbroadcast && wParam.ToInt32() == PbtPowerSettingChange)
+        {
+            var setting = Marshal.PtrToStructure<PowerBroadcastSetting>(lParam);
+            if (setting.PowerSetting == ConsoleDisplayStateGuid)
+            {
+                if (setting.Data == DisplayOff)
+                {
+                    _isDisplayOff = true;
+                    PauseTracking("Paused while monitor is off", DateTime.Now);
+                }
+                else if (setting.Data == DisplayOn)
+                {
+                    _isDisplayOff = false;
+                    EvaluateIdleState();
+                }
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void EvaluateIdleState()
+    {
+        if (_isDisplayOff)
+        {
+            return;
+        }
+
+        var lastInputAt = GetLastInputTime();
+        var idleDuration = DateTime.Now - lastInputAt;
+        if (idleDuration >= IdlePauseDelay)
+        {
+            PauseTracking("Paused while idle", lastInputAt);
+            return;
+        }
+
+        ResumeTracking();
+    }
+
+    private void PauseTracking(string reason, DateTime effectivePauseStart)
+    {
+        if (_isPaused)
+        {
+            IdleStatusText.Text = reason;
+            return;
+        }
+
+        var pauseAt = effectivePauseStart < _activeSegmentStartedAt ? DateTime.Now : effectivePauseStart;
+        if (pauseAt > DateTime.Now)
+        {
+            pauseAt = DateTime.Now;
+        }
+
+        _activeElapsed += pauseAt - _activeSegmentStartedAt;
+        if (_activeElapsed < TimeSpan.Zero)
+        {
+            _activeElapsed = TimeSpan.Zero;
+        }
+
+        _isPaused = true;
+        IdleStatusText.Text = reason;
+        SaveCurrentHours(true);
+    }
+
+    private void ResumeTracking()
+    {
+        if (!_isPaused)
+        {
+            IdleStatusText.Text = string.Empty;
+            return;
+        }
+
+        _activeSegmentStartedAt = DateTime.Now;
+        _isPaused = false;
+        IdleStatusText.Text = "Resumed " + DateTime.Now.ToString("HH:mm");
+        SaveCurrentHours(true);
+    }
+
     private void RefreshElapsed()
     {
-        var elapsed = TimeSpan.FromHours(_session.ExistingHours) + (DateTime.Now - _startedAt);
+        var elapsed = CurrentElapsed();
         ElapsedText.Text = $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
     }
 
     private double CurrentTotalHours()
     {
-        var elapsed = TimeSpan.FromHours(_session.ExistingHours) + (DateTime.Now - _startedAt);
-        return elapsed.TotalHours;
+        return CurrentElapsed().TotalHours;
+    }
+
+    private TimeSpan CurrentElapsed()
+    {
+        return _isPaused ? _activeElapsed : _activeElapsed + (DateTime.Now - _activeSegmentStartedAt);
     }
 
     private void SaveCurrentHours(bool keepLive)
@@ -153,10 +276,45 @@ public partial class ActiveWorkWindow : Window
             _displayTimer.Stop();
             _autosaveTimer.Stop();
             _visibilityTimer.Stop();
+            if (_powerNotificationHandle != IntPtr.Zero)
+            {
+                UnregisterPowerSettingNotification(_powerNotificationHandle);
+                _powerNotificationHandle = IntPtr.Zero;
+            }
+
+            _hwndSource?.RemoveHook(WndProc);
+            _hwndSource = null;
             return;
         }
 
         e.Cancel = true;
         Hide();
+    }
+
+    private static DateTime GetLastInputTime()
+    {
+        var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+        if (!GetLastInputInfo(ref info))
+        {
+            return DateTime.Now;
+        }
+
+        var idleMilliseconds = Environment.TickCount64 - info.Time;
+        return DateTime.Now.AddMilliseconds(-Math.Max(idleMilliseconds, 0));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint Size;
+        public uint Time;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PowerBroadcastSetting
+    {
+        public Guid PowerSetting;
+        public uint DataLength;
+        public byte Data;
     }
 }

@@ -24,6 +24,7 @@
                 <TextBlock x:Name="ActivityText" Foreground="#CBD5E1" FontSize="13" Margin="0,4,0,10" TextTrimming="CharacterEllipsis" />
                 <TextBlock x:Name="ElapsedText" Foreground="White" FontSize="34" FontWeight="Bold" />
                 <TextBlock x:Name="SavedText" Foreground="#94A3B8" FontSize="12" Margin="0,4,0,0" />
+                <TextBlock x:Name="IdleStatusText" Foreground="#FBBF24" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap" />
             </StackPanel>
 
             <DockPanel Grid.Row="2" LastChildFill="False">
