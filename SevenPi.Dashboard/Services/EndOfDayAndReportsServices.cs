@@ -19,17 +19,16 @@ public sealed class MySqlEndOfDayService(DbConnectionFactory connections) : IEnd
         conn.Open();
         using var cmd = new MySqlCommand(@"
 SELECT e.Id,
-       COALESCE(NULLIF(e.project_name, ''), aw.project_name) AS project_name,
-       COALESCE(NULLIF(e.shipment, ''), aw.shipment_desc) AS shipment_desc,
+       COALESCE(NULLIF(e.project_name, ''), MAX(NULLIF(aw.project_name, '')), '') AS project_name,
+       COALESCE(NULLIF(e.shipment, ''), MAX(NULLIF(aw.shipment_desc, '')), '') AS shipment_desc,
        e.date,
        CASE WHEN e.status = 1 THEN 'Complete' ELSE 'Open' END AS status_text
-FROM calendar.allotedworks aw
-INNER JOIN calendar.events e ON e.Id = aw.ship_id
-WHERE aw.emp_id = @empId
-  AND e.date <= CURDATE()
+FROM calendar.events e
+LEFT JOIN calendar.allotedworks aw ON aw.ship_id = e.Id
+WHERE e.date <= CURDATE()
   AND COALESCE(e.status, 0) <> 1
+GROUP BY e.Id, e.project_name, e.shipment, e.date, e.status
 ORDER BY e.date ASC, project_name ASC;", conn);
-        cmd.Parameters.AddWithValue("@empId", employeeId);
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
