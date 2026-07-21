@@ -19,10 +19,10 @@ public sealed class MySqlWorkService(DbConnectionFactory connections) : IWorkSer
 {
     public IReadOnlyList<WorkOption> LoadAllottedWork(string employeeId)
     {
-        return LoadWork(employeeId, DateTime.Today.AddDays(-14), DateTime.Today.AddMonths(2));
+        return LoadWork(employeeId, DateTime.Today, DateTime.Today.AddMonths(2), openOnly: true);
     }
 
-    private IReadOnlyList<WorkOption> LoadWork(string employeeId, DateTime startDate, DateTime endDate)
+    private IReadOnlyList<WorkOption> LoadWork(string employeeId, DateTime startDate, DateTime endDate, bool openOnly = false)
     {
         var rows = new List<WorkOption>();
         using var conn = connections.CreateCalendarConnection();
@@ -36,21 +36,25 @@ SELECT
     COALESCE(e.element, '') AS element_name,
     COALESCE(e.stage, '') AS stage_name,
     COALESCE(aw.role, '') AS role_name,
-    aw.date,
+    COALESCE(e.date, aw.date) AS work_date,
     COALESCE(e.client_id, '') AS client_id,
     COALESCE(e.proj_id, '') AS proj_id,
     CASE
-        WHEN aw.date < CURDATE() THEN 'Overdue'
-        WHEN aw.date = CURDATE() THEN 'Due today'
+        WHEN COALESCE(e.date, aw.date) < CURDATE() THEN 'Overdue'
+        WHEN COALESCE(e.date, aw.date) = CURDATE() THEN 'Due today'
         ELSE 'Scheduled'
     END AS status_text
 FROM allotedworks aw
 LEFT JOIN events e ON e.Id = aw.ship_id
-WHERE aw.emp_id = @empId AND aw.date >= @startDate AND aw.date <= @endDate
-ORDER BY aw.date ASC, project_name ASC;", conn);
+WHERE aw.emp_id = @empId
+  AND COALESCE(e.date, aw.date) >= @startDate
+  AND COALESCE(e.date, aw.date) <= @endDate
+  AND (@openOnly = 0 OR COALESCE(e.status, 0) = 0)
+ORDER BY work_date ASC, project_name ASC;", conn);
         cmd.Parameters.AddWithValue("@empId", employeeId);
         cmd.Parameters.AddWithValue("@startDate", startDate.ToString("yyyy-MM-dd"));
         cmd.Parameters.AddWithValue("@endDate", endDate.ToString("yyyy-MM-dd"));
+        cmd.Parameters.AddWithValue("@openOnly", openOnly ? 1 : 0);
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
@@ -64,7 +68,7 @@ ORDER BY aw.date ASC, project_name ASC;", conn);
                 ReadString(reader, "stage_name"),
                 role,
                 RoleToDepartment(role),
-                ReadDateValue(reader, "date"),
+                ReadDateValue(reader, "work_date"),
                 ReadString(reader, "status_text"),
                 ReadString(reader, "client_id"),
                 ReadString(reader, "proj_id")));
