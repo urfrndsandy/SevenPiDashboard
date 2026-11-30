@@ -160,6 +160,9 @@ public static class ChatAttention
     [DllImport("user32.dll")]
     private static extern bool FlashWindowEx(ref FlashInfo info);
 
+    /// <summary>Flash the taskbar button until the user switches to the window (no sound, no focus change).</summary>
+    public static void FlashTaskbar(Window window) => Flash(window);
+
     private static void Flash(Window window)
     {
         var handle = new WindowInteropHelper(window).Handle;

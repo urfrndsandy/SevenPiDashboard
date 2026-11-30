@@ -27,7 +27,10 @@ public sealed record ChatConversation(
     DateTime? LastMessageAtUtc,
     int UnreadCount,
     bool HasOnlineParticipant,
-    long LastReadMessageId);
+    long LastReadMessageId)
+{
+    public bool HasUnread => UnreadCount > 0;
+}
 
 public sealed record ChatMessage(
     long Id,

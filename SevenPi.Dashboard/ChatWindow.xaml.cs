@@ -116,6 +116,76 @@ public partial class ChatWindow : Window
         await OpenConversationTabAsync(conversation);
     }
 
+    /// <summary>
+    /// A message arrived: show the chat window and the sender's tab without taking focus away from
+    /// whatever the user is doing. The chat stays unread (tab highlighted) until they actually look at it.
+    /// </summary>
+    public async Task ShowIncomingAsync(ChatConversation conversation)
+    {
+        var userIsHere = IsUserViewingMessages;
+        ShowWithoutActivating();
+
+        var existing = OpenConversations.FirstOrDefault(item => item.Id.Equals(conversation.Id, StringComparison.OrdinalIgnoreCase));
+        var target = existing ?? conversation;
+        if (existing == null)
+        {
+            _suppressTabSelectionEvents = true;
+            try
+            {
+                OpenConversations.Add(conversation);
+            }
+            finally
+            {
+                _suppressTabSelectionEvents = false;
+            }
+        }
+
+        // Bring the new chat to the front tab, unless the user is in this window right now or has a
+        // half-written message (switching would send their draft to the wrong person).
+        var hasDraft = MessageInput.Text.Length > 0 || PendingAttachments.Count > 0;
+        if (!userIsHere && !hasDraft && _currentConversation?.Id.Equals(target.Id, StringComparison.OrdinalIgnoreCase) != true)
+        {
+            _suppressTabSelectionEvents = true;
+            try
+            {
+                OpenChatTabs.SelectedItem = target;
+            }
+            finally
+            {
+                _suppressTabSelectionEvents = false;
+            }
+
+            await ActivateConversationAsync(target);
+        }
+
+        if (!IsActive)
+        {
+            ChatAttention.FlashTaskbar(this);
+        }
+    }
+
+    private void ShowWithoutActivating()
+    {
+        if (!IsVisible)
+        {
+            var showActivated = ShowActivated;
+            ShowActivated = false;
+            Show();
+            ShowActivated = showActivated;
+        }
+        else if (WindowState == WindowState.Minimized)
+        {
+            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (handle != IntPtr.Zero)
+            {
+                ShowWindow(handle, 4); // SW_SHOWNOACTIVATE: restore without taking focus
+            }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
     private async Task RefreshContactsAsync()
     {
         try
@@ -292,7 +362,9 @@ public partial class ChatWindow : Window
 
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (MessageInput.IsVisible && MessageInput.IsEnabled)
+            // Never focus while another app is in front: that could pull this window forward.
+            // The Activated handler focuses the box once the user comes to the chat.
+            if (IsActive && MessageInput.IsVisible && MessageInput.IsEnabled)
             {
                 MessageInput.Focus();
                 Keyboard.Focus(MessageInput);
@@ -389,8 +461,9 @@ public partial class ChatWindow : Window
             }
 
             ScrollMessagesToEnd();
+            // Only count it as read when the user is looking; otherwise the Activated handler does it later.
             var lastMessageId = messages.Count == 0 ? conversation.LastReadMessageId : messages[^1].Id;
-            if (lastMessageId > 0)
+            if (lastMessageId > 0 && IsUserViewingMessages)
             {
                 await _chat.MarkReadAsync(conversation.Id, lastMessageId);
             }

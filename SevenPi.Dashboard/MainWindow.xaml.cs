@@ -304,7 +304,14 @@ public partial class MainWindow : Window
 
     private void ChatClient_MessageReceived(ChatMessage message)
     {
-        if (_viewModel.CurrentUser == null || message.SenderEmployeeId == _viewModel.CurrentUser.EmployeeId || _chatWindow?.IsConversationOpen(message.ConversationId) == true)
+        if (_viewModel.CurrentUser == null || message.SenderEmployeeId == _viewModel.CurrentUser.EmployeeId)
+        {
+            return;
+        }
+
+        var alreadyOpen = _chatWindow?.IsConversationOpen(message.ConversationId) == true;
+        Dispatcher.BeginInvoke(new Action(() => _ = ShowIncomingChatAsync(message.ConversationId)));
+        if (alreadyOpen)
         {
             return;
         }
@@ -339,6 +346,32 @@ public partial class MainWindow : Window
                     () => _ = OpenChatMessageAsync(buzz.ConversationId), clickAnywhere: true);
             }
         }));
+    }
+
+    // New message: pop the chat window up with that tab, without stealing focus or marking it read.
+    private async Task ShowIncomingChatAsync(string conversationId)
+    {
+        try
+        {
+            var conversations = await _chatClient.GetConversationsAsync();
+            var conversation = conversations.FirstOrDefault(item => item.Id.Equals(conversationId, StringComparison.OrdinalIgnoreCase));
+            if (conversation == null)
+            {
+                return;
+            }
+
+            if (_chatWindow == null)
+            {
+                _chatWindow = new ChatWindow(_chatClient, showRoster: false);
+                _chatWindow.Closed += (_, _) => _chatWindow = null;
+            }
+
+            await _chatWindow.ShowIncomingAsync(conversation);
+        }
+        catch
+        {
+            // The toast is still shown; the user can open the chat from there.
+        }
     }
 
     private async Task OpenChatMessageAsync(string conversationId)
