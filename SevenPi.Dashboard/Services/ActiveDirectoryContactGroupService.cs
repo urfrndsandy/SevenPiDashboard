@@ -9,13 +9,11 @@ namespace SevenPi.Dashboard.Services;
 public sealed class ActiveDirectoryContactGroupService
 {
     private const uint DirectoryServiceRequired = 0x00000010;
-    private static readonly HashSet<string> BuiltInGroups = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Domain Users",
-        "Domain Computers",
-        "Authenticated Users",
-        "Everyone"
-    };
+
+    /// <summary>
+    /// Only groups whose Notes field (the AD "info" attribute) contains this word are shown in Messenger.
+    /// </summary>
+    private const string MessengerTag = "Messenger";
 
     public Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> LoadGroupsByEmailAsync(
         IReadOnlyCollection<ChatUser> contacts,
@@ -55,6 +53,8 @@ public sealed class ActiveDirectoryContactGroupService
         {
             throw new InvalidOperationException("Active Directory did not return its directory search root.");
         }
+
+        var messengerGroups = LoadMessengerGroupDns(connection, baseDn, cancellationToken);
 
         var requestedEmails = contacts
             .Select(contact => contact.EmailAddress.Trim())
@@ -101,8 +101,13 @@ public sealed class ActiveDirectoryContactGroupService
 
                 foreach (var groupDn in entry.Attributes["memberOf"]!.GetValues(typeof(string)).Cast<string>())
                 {
+                    if (!messengerGroups.Contains(groupDn))
+                    {
+                        continue;
+                    }
+
                     var groupName = ExtractCommonName(groupDn);
-                    if (!string.IsNullOrWhiteSpace(groupName) && !BuiltInGroups.Contains(groupName))
+                    if (!string.IsNullOrWhiteSpace(groupName))
                     {
                         groups.Add(groupName);
                     }
@@ -118,6 +123,35 @@ public sealed class ActiveDirectoryContactGroupService
             entry => entry.Key,
             entry => (IReadOnlyList<string>)entry.Value.OrderBy(group => group, StringComparer.OrdinalIgnoreCase).ToArray(),
             StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Distinguished names of the groups marked for Messenger in their Notes.</summary>
+    private static HashSet<string> LoadMessengerGroupDns(LdapConnection connection, string baseDn, CancellationToken cancellationToken)
+    {
+        var groups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var page = new PageResultRequestControl(500);
+        var search = new SearchRequest(
+            baseDn,
+            "(&(objectCategory=group)(info=*" + MessengerTag + "*))",
+            SearchScope.Subtree,
+            "distinguishedName");
+        search.Controls.Add(page);
+
+        do
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = (SearchResponse)connection.SendRequest(search);
+            foreach (SearchResultEntry entry in response.Entries)
+            {
+                groups.Add(entry.DistinguishedName);
+            }
+
+            var nextPage = response.Controls.OfType<PageResultResponseControl>().FirstOrDefault();
+            page.Cookie = nextPage?.Cookie ?? Array.Empty<byte>();
+        }
+        while (page.Cookie.Length > 0);
+
+        return groups;
     }
 
     private static string LocateDomainController(string domainName)

@@ -15,6 +15,11 @@ public sealed record ChatUser(
 
 public sealed record ChatContactGroup(string GroupName, IReadOnlyList<ChatUser> Users)
 {
+    public const string Ungrouped = "Not in any group";
+
+    /// <summary>Open/closed state of the group's expander (two-way bound).</summary>
+    public bool IsExpanded { get; set; } = true;
+
     public string OnlineSummary => $"({Users.Count(user => user.IsOnline)} online)";
 }
 

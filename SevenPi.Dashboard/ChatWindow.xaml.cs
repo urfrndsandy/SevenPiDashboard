@@ -194,7 +194,12 @@ public partial class ChatWindow : Window
             IReadOnlyDictionary<string, IReadOnlyList<string>> groupsByEmail;
             try
             {
-                groupsByEmail = await _directoryGroups.LoadGroupsByEmailAsync(contacts);
+                // Include the signed-in user so we know which groups they belong to.
+                var me = _chat.CurrentUser;
+                var lookup = me == null || contacts.Any(contact => contact.EmailAddress.Equals(me.EmailAddress, StringComparison.OrdinalIgnoreCase))
+                    ? contacts
+                    : contacts.Append(me).ToList();
+                groupsByEmail = await _directoryGroups.LoadGroupsByEmailAsync(lookup);
                 RosterStatusText.Text = contacts.Count == 0 ? "No directory contacts found." : $"{contacts.Count} contacts from the active directory.";
             }
             catch (Exception ex)
@@ -203,10 +208,18 @@ public partial class ChatWindow : Window
                 RosterStatusText.Text = $"Showing contacts without directory groups: {ex.Message}";
             }
 
+            // Only show the Messenger groups the signed-in user is a member of.
+            var myEmail = _chat.CurrentUser?.EmailAddress.Trim() ?? string.Empty;
+            var myGroups = new HashSet<string>(
+                groupsByEmail.TryGetValue(myEmail, out var mine) ? mine : Array.Empty<string>(),
+                StringComparer.OrdinalIgnoreCase);
+
             _allContacts.Clear();
             _allContacts.AddRange(contacts.Select(contact => contact with
             {
-                ContactGroups = groupsByEmail.TryGetValue(contact.EmailAddress.Trim(), out var groups) ? groups : Array.Empty<string>(),
+                ContactGroups = groupsByEmail.TryGetValue(contact.EmailAddress.Trim(), out var groups)
+                    ? groups.Where(myGroups.Contains).ToArray()
+                    : Array.Empty<string>(),
                 // The server reports presence with each contact; combine it with the live hub cache
                 // so a missed snapshot cannot leave everyone showing as offline.
                 IsOnline = contact.IsOnline || _chat.IsUserOnline(contact.EmployeeId)
@@ -220,6 +233,9 @@ public partial class ChatWindow : Window
         }
     }
 
+    private readonly Dictionary<string, bool> _groupExpanded = new(StringComparer.OrdinalIgnoreCase);
+    private bool _contactsShownForSearch;
+
     private void ApplyContactFilter()
     {
         var query = ContactSearchBox.Text.Trim();
@@ -231,10 +247,10 @@ public partial class ChatWindow : Window
             .ToList();
 
         var grouped = matching
-            .SelectMany(contact => (contact.GroupNames.Count == 0 ? new[] { "Not in any group" } : contact.GroupNames)
+            .SelectMany(contact => (contact.GroupNames.Count == 0 ? new[] { ChatContactGroup.Ungrouped } : contact.GroupNames)
                 .Select(group => (Group: group, Contact: contact)))
             .GroupBy(item => item.Group, StringComparer.OrdinalIgnoreCase)
-            .OrderBy(group => group.Key.Equals("Not in any group", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .OrderBy(group => group.Key.Equals(ChatContactGroup.Ungrouped, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
             .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
             .Select(group => new ChatContactGroup(group.Key, group.Select(item => item.Contact)
                 .DistinctBy(contact => contact.EmployeeId)
@@ -242,6 +258,26 @@ public partial class ChatWindow : Window
                 .ThenBy(contact => contact.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToArray()))
             .ToArray();
+
+        // Keep whatever the user opened or closed. "Not in any group" starts collapsed;
+        // while searching everything is opened so matches are visible.
+        if (!_contactsShownForSearch)
+        {
+            foreach (var existing in ContactGroups)
+            {
+                _groupExpanded[existing.GroupName] = existing.IsExpanded;
+            }
+        }
+
+        _contactsShownForSearch = query.Length > 0;
+
+        foreach (var group in grouped)
+        {
+            group.IsExpanded = query.Length > 0
+                || (_groupExpanded.TryGetValue(group.GroupName, out var expanded)
+                    ? expanded
+                    : !group.GroupName.Equals(ChatContactGroup.Ungrouped, StringComparison.OrdinalIgnoreCase));
+        }
 
         ContactGroups.Clear();
         foreach (var group in grouped)
