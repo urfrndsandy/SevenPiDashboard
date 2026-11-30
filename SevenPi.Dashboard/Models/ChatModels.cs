@@ -38,8 +38,14 @@ public sealed record ChatMessage(
     DateTime SentAtUtc,
     int ReadByCount,
     int DeliveredCount = 0,
-    int RecipientCount = 0)
+    int RecipientCount = 0,
+    string? AttachmentId = null,
+    string? AttachmentName = null,
+    long AttachmentSize = 0,
+    string? AttachmentContentType = null)
 {
+    public string PreviewText => Body.Length > 0 ? Body : "\U0001F4CE " + (AttachmentName ?? "Attachment");
+
     public string SentAtText => SentAtUtc.ToLocalTime().ToString("HH:mm");
 }
 

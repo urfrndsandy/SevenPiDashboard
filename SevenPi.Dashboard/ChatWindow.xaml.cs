@@ -1,7 +1,12 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using SevenPi.Dashboard.Models;
 using SevenPi.Dashboard.Services;
@@ -25,6 +30,14 @@ public partial class ChatWindow : Window
     private bool _suppressSelectionEvents;
     private bool _suppressTabSelectionEvents;
     private bool _contactsLoaded;
+
+    // Attachments, screenshots and emoji
+    private readonly Dictionary<string, ImageSource> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _thumbnailsLoading = new(StringComparer.OrdinalIgnoreCase);
+    private string? _pendingConversationId;
+    private bool _sending;
+
+    public ObservableCollection<PendingAttachment> PendingAttachments { get; } = new();
 
     public ChatWindow(ChatClientService chat, bool showRoster = true, Func<ChatConversation, Task>? openConversationHandler = null)
     {
@@ -54,6 +67,8 @@ public partial class ChatWindow : Window
             Loaded += async (_, _) => await RefreshConversationsAsync();
         }
         DataContext = this;
+        PendingAttachments.CollectionChanged += (_, _) =>
+            PendingList.Visibility = PendingAttachments.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         ConversationList.SelectedItem = null;
         SignedInText.Text = chat.CurrentUser?.DisplayName ?? string.Empty;
         Conversations = new ObservableCollection<ChatConversation>();
@@ -313,6 +328,12 @@ public partial class ChatWindow : Window
 
     private async Task LoadMessagesAsync(ChatConversation conversation)
     {
+        if (_pendingConversationId != null && !_pendingConversationId.Equals(conversation.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            PendingAttachments.Clear();
+            _pendingConversationId = null;
+        }
+
         var generation = Interlocked.Increment(ref _messageLoadGeneration);
         try
         {
@@ -325,7 +346,7 @@ public partial class ChatWindow : Window
             Messages.Clear();
             foreach (var message in messages)
             {
-                Messages.Add(ToMessageItem(message));
+                AddMessageItem(ToMessageItem(message));
             }
 
             ScrollMessagesToEnd();
@@ -467,22 +488,60 @@ public partial class ChatWindow : Window
 
     private async Task SendCurrentMessageAsync()
     {
-        if (_currentConversation == null || string.IsNullOrWhiteSpace(MessageInput.Text))
+        if (_currentConversation == null || _sending)
         {
             return;
         }
 
-        var body = MessageInput.Text.Trim();
+        var text = MessageInput.Text.Trim();
+        if (PendingAttachments.Count == 0 && text.Length == 0)
+        {
+            return;
+        }
+
+        var conversation = _currentConversation;
+        _sending = true;
+        SendButton.IsEnabled = false;
         try
         {
             await StopTypingAsync();
-            await _chat.SendMessageAsync(_currentConversation.Id, body);
-            MessageInput.Clear();
+            if (PendingAttachments.Count == 0)
+            {
+                await _chat.SendMessageAsync(conversation.Id, text);
+                MessageInput.Clear();
+            }
+            else
+            {
+                // The typed text goes out as the caption of the first file, like WhatsApp.
+                var caption = text;
+                foreach (var pending in PendingAttachments.ToList())
+                {
+                    ConversationStatusText.Text = $"Sending {pending.FileName}…";
+                    var sent = await _chat.SendAttachmentAsync(conversation.Id, pending.FileName, pending.ReadContent(), pending.ContentType, caption);
+                    caption = string.Empty;
+                    MessageInput.Clear();
+                    PendingAttachments.Remove(pending);
+                    if (_currentConversation?.Id == conversation.Id && Messages.All(item => item.Id != sent.Id))
+                    {
+                        AddMessageItem(ToMessageItem(sent));
+                        ScrollMessagesToEnd();
+                    }
+                }
+
+                _pendingConversationId = null;
+                UpdateConversationStatus(conversation);
+            }
+
             MessageInput.Focus();
         }
         catch (Exception ex)
         {
             ConversationStatusText.Text = ex.Message;
+        }
+        finally
+        {
+            _sending = false;
+            SendButton.IsEnabled = true;
         }
     }
 
@@ -490,6 +549,12 @@ public partial class ChatWindow : Window
     // newline) before KeyDown fires. Enter sends; Shift+Enter falls through and inserts a new line.
     private async void MessageInput_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && TryPasteAttachments())
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key != Key.Enter && e.Key != Key.Return)
         {
             return;
@@ -574,7 +639,7 @@ public partial class ChatWindow : Window
             {
                 if (Messages.All(item => item.Id != message.Id))
                 {
-                    Messages.Add(ToMessageItem(message));
+                    AddMessageItem(ToMessageItem(message));
                     ScrollMessagesToEnd();
                 }
 
@@ -804,7 +869,440 @@ public partial class ChatWindow : Window
             isMine,
             read,
             delivered,
-            message.RecipientCount);
+            message.RecipientCount,
+            message.AttachmentId,
+            message.AttachmentName,
+            message.AttachmentSize,
+            message.AttachmentContentType,
+            ShowSender: !isMine && _currentConversation?.IsGroup == true,
+            Thumbnail: message.AttachmentId != null && _thumbnailCache.TryGetValue(message.AttachmentId, out var cached) ? cached : null);
+    }
+
+    // ---------------------------------------------------------------- attachments
+
+    private void AddMessageItem(ChatMessageItem item)
+    {
+        Messages.Add(item);
+        if (item.IsImage && item.Thumbnail == null)
+        {
+            _ = LoadThumbnailAsync(item.AttachmentId!);
+        }
+    }
+
+    private async Task LoadThumbnailAsync(string attachmentId)
+    {
+        if (!_thumbnailsLoading.Add(attachmentId))
+        {
+            return;
+        }
+
+        try
+        {
+            var bytes = await _chat.DownloadAttachmentAsync(attachmentId);
+            var image = LoadBitmap(bytes, 600);
+            _thumbnailCache[attachmentId] = image;
+            for (var index = 0; index < Messages.Count; index++)
+            {
+                if (attachmentId.Equals(Messages[index].AttachmentId, StringComparison.OrdinalIgnoreCase))
+                {
+                    Messages[index] = Messages[index] with { Thumbnail = image };
+                }
+            }
+        }
+        catch
+        {
+            // Leave the "Loading image…" placeholder; clicking still opens the file.
+        }
+        finally
+        {
+            _thumbnailsLoading.Remove(attachmentId);
+        }
+    }
+
+    private static BitmapSource LoadBitmap(byte[] bytes, int maxWidth)
+    {
+        using (var probe = new MemoryStream(bytes))
+        {
+            var frame = BitmapDecoder.Create(probe, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
+            if (frame.PixelWidth <= maxWidth)
+            {
+                frame.Freeze();
+                return frame;
+            }
+        }
+
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.DecodePixelWidth = maxWidth;
+        image.StreamSource = new MemoryStream(bytes);
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
+
+    private async void Attachment_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ChatMessageItem item } && item.HasAttachment)
+        {
+            e.Handled = true;
+            await OpenAttachmentAsync(item);
+        }
+    }
+
+    private async void OpenAttachmentMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ChatMessageItem item } && item.HasAttachment)
+        {
+            await OpenAttachmentAsync(item);
+        }
+    }
+
+    private async Task OpenAttachmentAsync(ChatMessageItem item)
+    {
+        try
+        {
+            var folder = Path.Combine(Path.GetTempPath(), "7PiChat", item.AttachmentId!);
+            var path = Path.Combine(folder, SafeLocalFileName(item.AttachmentName));
+            if (!File.Exists(path))
+            {
+                ConversationStatusText.Text = $"Downloading {item.AttachmentName}…";
+                var bytes = await _chat.DownloadAttachmentAsync(item.AttachmentId!);
+                Directory.CreateDirectory(folder);
+                await File.WriteAllBytesAsync(path, bytes);
+                if (_currentConversation != null)
+                {
+                    UpdateConversationStatus(_currentConversation);
+                }
+            }
+
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ConversationStatusText.Text = "Could not open the file: " + ex.Message;
+        }
+    }
+
+    private async void SaveAttachmentMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ChatMessageItem item } || !item.HasAttachment)
+        {
+            return;
+        }
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            FileName = SafeLocalFileName(item.AttachmentName),
+            Filter = "All files (*.*)|*.*",
+            OverwritePrompt = true
+        };
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var bytes = await _chat.DownloadAttachmentAsync(item.AttachmentId!);
+            await File.WriteAllBytesAsync(dialog.FileName, bytes);
+            ConversationStatusText.Text = "Saved " + Path.GetFileName(dialog.FileName);
+        }
+        catch (Exception ex)
+        {
+            ConversationStatusText.Text = "Could not save the file: " + ex.Message;
+        }
+    }
+
+    private void CopyMessageMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ChatMessageItem item } && item.HasBody)
+        {
+            try
+            {
+                Clipboard.SetText(item.Body);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static string SafeLocalFileName(string? name)
+    {
+        var fileName = Path.GetFileName(name ?? string.Empty);
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+        {
+            fileName = fileName.Replace(invalid, '_');
+        }
+
+        return string.IsNullOrWhiteSpace(fileName) ? "file" : fileName;
+    }
+
+    private void AttachButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentConversation == null)
+        {
+            return;
+        }
+
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Send files",
+            Multiselect = true,
+            Filter = "All files (*.*)|*.*"
+        };
+        if (dialog.ShowDialog(this) == true)
+        {
+            foreach (var path in dialog.FileNames)
+            {
+                AddPendingFile(path);
+            }
+
+            MessageInput.Focus();
+        }
+    }
+
+    private void AddPendingFile(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return;
+            }
+
+            if (info.Length == 0 || info.Length > ChatFileTypes.MaxAttachmentBytes)
+            {
+                ConversationStatusText.Text = info.Length == 0
+                    ? $"{info.Name} is empty."
+                    : $"{info.Name} is {ChatFileTypes.FormatSize(info.Length)}; files are limited to {ChatFileTypes.FormatSize(ChatFileTypes.MaxAttachmentBytes)}.";
+                return;
+            }
+
+            var contentType = ChatFileTypes.ContentTypeFor(info.Name);
+            ImageSource? preview = null;
+            if (ChatFileTypes.IsPreviewableImage(contentType))
+            {
+                try
+                {
+                    preview = LoadBitmap(File.ReadAllBytes(path), 200);
+                }
+                catch
+                {
+                }
+            }
+
+            AddPending(new PendingAttachment
+            {
+                FileName = info.Name,
+                ContentType = contentType,
+                Size = info.Length,
+                FilePath = info.FullName,
+                Preview = preview
+            });
+        }
+        catch (Exception ex)
+        {
+            ConversationStatusText.Text = "Could not add the file: " + ex.Message;
+        }
+    }
+
+    private void AddPending(PendingAttachment attachment)
+    {
+        _pendingConversationId = _currentConversation?.Id;
+        PendingAttachments.Add(attachment);
+    }
+
+    private void RemovePending_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: PendingAttachment attachment })
+        {
+            PendingAttachments.Remove(attachment);
+        }
+    }
+
+    private void ConversationPane_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) && _currentConversation != null ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void ConversationPane_Drop(object sender, DragEventArgs e)
+    {
+        if (_currentConversation != null && e.Data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            foreach (var path in files.Where(File.Exists))
+            {
+                AddPendingFile(path);
+            }
+
+            MessageInput.Focus();
+        }
+    }
+
+    // Ctrl+V: an image on the clipboard (screenshot) or copied files become pending attachments.
+    private bool TryPasteAttachments()
+    {
+        if (_currentConversation == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                foreach (var path in Clipboard.GetFileDropList().Cast<string>().Where(File.Exists))
+                {
+                    AddPendingFile(path);
+                }
+
+                return true;
+            }
+
+            var image = TryReadClipboardImage("Pasted image");
+            if (image != null)
+            {
+                AddPending(image);
+                return true;
+            }
+        }
+        catch
+        {
+            // Clipboard busy: fall back to a normal text paste.
+        }
+
+        return false;
+    }
+
+    private static PendingAttachment? TryReadClipboardImage(string namePrefix)
+    {
+        try
+        {
+            byte[]? png = null;
+            if (Clipboard.ContainsData("PNG") && Clipboard.GetData("PNG") is MemoryStream pngStream)
+            {
+                png = pngStream.ToArray();
+            }
+            else if (Clipboard.ContainsImage() && Clipboard.GetImage() is BitmapSource source)
+            {
+                // Drop the alpha channel: clipboard DIBs often carry a bogus one that renders as black/transparent.
+                var opaque = new FormatConvertedBitmap(source, PixelFormats.Bgr32, null, 0);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(opaque));
+                using var output = new MemoryStream();
+                encoder.Save(output);
+                png = output.ToArray();
+            }
+
+            if (png == null || png.Length == 0)
+            {
+                return null;
+            }
+
+            return new PendingAttachment
+            {
+                FileName = $"{namePrefix} {DateTime.Now:yyyy-MM-dd HH.mm.ss}.png",
+                ContentType = "image/png",
+                Size = png.Length,
+                Content = png,
+                Preview = LoadBitmap(png, 200)
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Snip & Sketch: our own capture overlay, then the sketch editor; the result becomes a pending attachment.
+    private async void SnipButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentConversation == null)
+        {
+            return;
+        }
+
+        var conversation = _currentConversation;
+        BitmapSource? snip;
+        var wasVisible = IsVisible;
+        try
+        {
+            // Get the chat window out of the way so the user can capture what is behind it.
+            if (wasVisible)
+            {
+                Hide();
+                await Task.Delay(250);
+            }
+
+            snip = SnipOverlayWindow.CaptureRegion();
+        }
+        catch (Exception ex)
+        {
+            snip = null;
+            ConversationStatusText.Text = "Could not capture the screen: " + ex.Message;
+        }
+        finally
+        {
+            if (wasVisible)
+            {
+                Show();
+            }
+        }
+
+        if (snip == null)
+        {
+            Activate();
+            return;
+        }
+
+        var editor = new SketchEditorWindow(snip) { Owner = this };
+        if (editor.ShowDialog() == true && editor.ResultPng is { Length: > 0 } png && ReferenceEquals(conversation, _currentConversation))
+        {
+            AddPending(new PendingAttachment
+            {
+                FileName = $"Screenshot {DateTime.Now:yyyy-MM-dd HH.mm.ss}.png",
+                ContentType = "image/png",
+                Size = png.Length,
+                Content = png,
+                Preview = LoadBitmap(png, 200)
+            });
+        }
+
+        Activate();
+        MessageInput.Focus();
+    }
+
+    // ---------------------------------------------------------------- emoji
+
+    private void EmojiButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (EmojiPopup.IsOpen)
+        {
+            EmojiPopup.IsOpen = false;
+            return;
+        }
+
+        EmojiPickerPanel.EnsureLoaded();
+        EmojiPickerPanel.RefreshRecent();
+        EmojiPopup.IsOpen = true;
+    }
+
+    private void MessageInputBorder_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        // Clicking the padding around the input still puts the caret in it.
+        MessageInput.Focus();
+        MessageInput.CaretIndex = MessageInput.Text.Length;
+    }
+
+    private void EmojiPickerPanel_EmojiPicked(object? sender, string emoji)
+    {
+        var start = MessageInput.SelectionStart;
+        MessageInput.SelectedText = emoji;
+        MessageInput.SelectionLength = 0;
+        MessageInput.SelectionStart = start + emoji.Length;
     }
 
     private void ScrollMessagesToEnd()

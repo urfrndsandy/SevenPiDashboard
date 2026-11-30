@@ -96,6 +96,14 @@ try {
         throw "Could not grant Network Service access to the TLS certificate private key."
     }
 
+    # Chat file attachments are stored here; the service (Network Service) must be able to write them.
+    $attachmentRoot = "C:\ProgramData\SevenPi\ChatAttachments"
+    New-Item -ItemType Directory -Path $attachmentRoot -Force | Out-Null
+    & icacls.exe $attachmentRoot /grant "*S-1-5-20:(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not grant Network Service access to the chat attachment folder."
+    }
+
     $serviceRegistryPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
     New-ItemProperty -Path $serviceRegistryPath -Name Environment -PropertyType MultiString `
         -Value @("SEVENPI_CHAT_TLS_THUMBPRINT=$normalizedThumbprint", "SEVENPI_CHAT_PORT=$Port") -Force | Out-Null

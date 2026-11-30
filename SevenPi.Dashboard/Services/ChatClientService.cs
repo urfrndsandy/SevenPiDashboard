@@ -16,6 +16,8 @@ public sealed class ChatClientService : IAsyncDisposable
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const string ChatCertificateSha256Pin = "BA1CBD6276577FB3C391AC8CBA006D3047766694A5C5441B9CC1F2F59B3F461C";
     private readonly HttpClient _httpClient;
+    // Separate client for file transfers: the normal one gives up after 15 seconds.
+    private readonly HttpClient _transferClient;
     private readonly SemaphoreSlim _hubStartLock = new(1, 1);
     private readonly SemaphoreSlim _hubInvokeLock = new(1, 1);
     private HubConnection? _hubConnection;
@@ -41,6 +43,7 @@ public sealed class ChatClientService : IAsyncDisposable
 
         var handler = CreatePinnedHandler();
         _httpClient = new HttpClient(handler) { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(15) };
+        _transferClient = new HttpClient(CreatePinnedHandler()) { BaseAddress = baseUri, Timeout = TimeSpan.FromMinutes(10) };
     }
 
     public ChatUser? CurrentUser { get; private set; }
@@ -218,6 +221,55 @@ public sealed class ChatClientService : IAsyncDisposable
             ?? throw new InvalidDataException("The chat service returned an empty read status.");
     }
 
+    /// <summary>Uploads a file (or screenshot) with an optional caption as a new chat message.</summary>
+    public async Task<ChatMessage> SendAttachmentAsync(
+        string conversationId,
+        string fileName,
+        byte[] content,
+        string contentType,
+        string? caption,
+        CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        var filePart = new ByteArrayContent(content);
+        filePart.Headers.ContentType = MediaTypeHeaderValue.TryParse(contentType, out var parsedType)
+            ? parsedType
+            : new MediaTypeHeaderValue("application/octet-stream");
+        form.Add(filePart, "file", fileName);
+        form.Add(new StringContent(caption ?? string.Empty), "caption");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"api/chat/conversations/{Uri.EscapeDataString(conversationId)}/attachments")
+        {
+            Content = form
+        };
+        using var response = await SendTransferAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateApiExceptionAsync(response, "Could not send the file.", cancellationToken);
+        }
+
+        return await response.Content.ReadFromJsonAsync<ChatMessage>(JsonOptions, cancellationToken)
+            ?? throw new InvalidDataException("The chat service returned an empty response.");
+    }
+
+    public async Task<byte[]> DownloadAttachmentAsync(string attachmentId, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"api/chat/attachments/{Uri.EscapeDataString(attachmentId)}");
+        using var response = await SendTransferAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateApiExceptionAsync(response, "Could not download the file.", cancellationToken);
+        }
+
+        return await response.Content.ReadAsByteArrayAsync(cancellationToken);
+    }
+
+    private Task<HttpResponseMessage> SendTransferAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var token = _accessToken ?? throw new InvalidOperationException("Chat is not signed in yet. Try again in a moment.");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return _transferClient.SendAsync(request, cancellationToken);
+    }
+
     public Task SendMessageAsync(string conversationId, string body, CancellationToken cancellationToken = default) =>
         InvokeHubAsync("SendMessage", cancellationToken, conversationId, body);
 
@@ -231,6 +283,7 @@ public sealed class ChatClientService : IAsyncDisposable
     {
         await LogoutAsync();
         _httpClient.Dispose();
+        _transferClient.Dispose();
     }
 
     private async Task ConnectHubAsync(CancellationToken cancellationToken = default)

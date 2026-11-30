@@ -290,8 +290,145 @@ app.MapPost("/api/chat/conversations/{conversationId}/read", async (
     return Results.Ok(receipt);
 });
 
+// ---- Attachments: files, images and screenshots ----
+// Executable and script types are refused so chat cannot be used to pass runnable files around.
+var blockedAttachmentExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+{
+    ".exe", ".com", ".scr", ".pif", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".msi", ".msp", ".msc", ".hta", ".cpl", ".jar", ".lnk", ".reg", ".dll", ".sys", ".inf", ".application", ".appref-ms"
+};
+
+app.MapPost("/api/chat/conversations/{conversationId}/attachments", async (
+    HttpContext context,
+    string conversationId,
+    ChatConfiguration chatConfiguration,
+    IHubContext<ChatHub> hub,
+    CancellationToken cancellationToken) =>
+{
+    var user = CurrentUser(context);
+    if (!Guid.TryParse(conversationId, out var id))
+    {
+        return Results.BadRequest(new { message = "The conversation id is invalid." });
+    }
+
+    var conversation = id.ToString("D");
+    if (!await store.IsMemberAsync(conversation, user.EmployeeId, cancellationToken))
+    {
+        return Results.Forbid();
+    }
+
+    var bodySize = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+    if (bodySize is { IsReadOnly: false })
+    {
+        bodySize.MaxRequestBodySize = chatConfiguration.MaxAttachmentBytes + 1024 * 1024;
+    }
+
+    if (!context.Request.HasFormContentType)
+    {
+        return Results.BadRequest(new { message = "Send the file as multipart form data." });
+    }
+
+    var form = await context.Request.ReadFormAsync(cancellationToken);
+    var file = form.Files.GetFile("file");
+    var caption = form["caption"].ToString();
+    var maxMb = chatConfiguration.MaxAttachmentBytes / (1024 * 1024);
+    if (file == null || file.Length == 0)
+    {
+        return Results.BadRequest(new { message = "Choose a file to send." });
+    }
+
+    if (file.Length > chatConfiguration.MaxAttachmentBytes)
+    {
+        return Results.BadRequest(new { message = $"Files are limited to {maxMb} MB." });
+    }
+
+    var fileName = SafeFileName(file.FileName);
+    if (blockedAttachmentExtensions.Contains(Path.GetExtension(fileName)))
+    {
+        return Results.BadRequest(new { message = $"{Path.GetExtension(fileName)} files cannot be sent in chat. Zip it or share it another way." });
+    }
+
+    var attachmentId = Guid.NewGuid().ToString("D");
+    var now = DateTime.UtcNow;
+    var folder = Path.Combine(chatConfiguration.AttachmentRoot, now.ToString("yyyy"), now.ToString("MM"));
+    Directory.CreateDirectory(folder);
+    var storagePath = Path.Combine(folder, attachmentId + ".bin");
+    await using (var target = new FileStream(storagePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+    {
+        await file.CopyToAsync(target, cancellationToken);
+    }
+
+    try
+    {
+        var contentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType;
+        var message = await store.SendMessageAsync(
+            conversation,
+            user,
+            caption,
+            cancellationToken,
+            new ChatAttachmentInfo(attachmentId, conversation, fileName, contentType, file.Length, storagePath));
+        await hub.Clients.Group(ChatHub.ConversationGroup(conversation)).SendAsync("MessageReceived", message, cancellationToken);
+        return Results.Ok(message);
+    }
+    catch (ArgumentException ex)
+    {
+        File.Delete(storagePath);
+        return Results.BadRequest(new { message = ex.Message });
+    }
+    catch
+    {
+        File.Delete(storagePath);
+        throw;
+    }
+});
+
+app.MapGet("/api/chat/attachments/{attachmentId}", async (HttpContext context, string attachmentId, CancellationToken cancellationToken) =>
+{
+    var user = CurrentUser(context);
+    if (!Guid.TryParse(attachmentId, out var id))
+    {
+        return Results.BadRequest(new { message = "The attachment id is invalid." });
+    }
+
+    var attachment = await store.GetAttachmentForMemberAsync(id.ToString("D"), user.EmployeeId, cancellationToken);
+    if (attachment == null)
+    {
+        return Results.NotFound(new { message = "The file was not found or you do not have access to it." });
+    }
+
+    if (!File.Exists(attachment.StoragePath))
+    {
+        return Results.NotFound(new { message = "The file is no longer available on the chat server." });
+    }
+
+    return Results.File(attachment.StoragePath, attachment.ContentType, attachment.FileName);
+});
+
 app.MapHub<ChatHub>("/hubs/chat");
 app.Run();
+
+static string SafeFileName(string? name)
+{
+    var fileName = Path.GetFileName(name ?? string.Empty);
+    foreach (var invalid in Path.GetInvalidFileNameChars())
+    {
+        fileName = fileName.Replace(invalid, '_');
+    }
+
+    fileName = fileName.Trim().TrimEnd('.');
+    if (fileName.Length == 0)
+    {
+        fileName = "file";
+    }
+
+    if (fileName.Length > 200)
+    {
+        var extension = Path.GetExtension(fileName);
+        fileName = fileName[..(200 - Math.Min(extension.Length, 20))] + extension[..Math.Min(extension.Length, 20)];
+    }
+
+    return fileName;
+}
 
 static SessionIdentity CurrentUser(HttpContext context) => context.Items["SevenPiEmployee"] as SessionIdentity
     ?? throw new UnauthorizedAccessException("Your chat session has expired. Sign in again.");

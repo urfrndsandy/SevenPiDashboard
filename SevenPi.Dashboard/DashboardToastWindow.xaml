@@ -1,6 +1,7 @@
 <Window x:Class="SevenPi.Dashboard.DashboardToastWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:emoji="clr-namespace:Emoji.Wpf;assembly=Emoji.Wpf"
         Title="7Pi Dashboard Notification" Height="156" Width="430"
         WindowStyle="None" ResizeMode="NoResize" ShowActivated="False" ShowInTaskbar="False"
         Topmost="True" Background="Transparent" AllowsTransparency="True">
@@ -32,7 +33,7 @@
                     </StackPanel>
                     <Button DockPanel.Dock="Right" Content="x" Click="Close_Click" Width="28" Height="28" Background="Transparent" BorderThickness="0" Foreground="#667085" FontWeight="Bold" />
                 </DockPanel>
-                <TextBlock x:Name="MessageText" Grid.Row="1" TextWrapping="Wrap" Foreground="#344054" FontSize="13" Margin="44,10,8,6" />
+                <emoji:TextBlock x:Name="MessageText" Grid.Row="1" TextWrapping="Wrap" Foreground="#344054" FontSize="13" Margin="44,10,8,6" />
                 <DockPanel Grid.Row="2" LastChildFill="False">
                     <Button x:Name="PrimaryButton" DockPanel.Dock="Right" Content="Open" Click="PrimaryButton_Click" Height="30" MinWidth="84" Padding="12,0" Background="#0F766E" Foreground="White" BorderThickness="0" FontWeight="SemiBold" />
                 </DockPanel>

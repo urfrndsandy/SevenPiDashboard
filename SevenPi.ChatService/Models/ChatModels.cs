@@ -30,7 +30,20 @@ public sealed record ChatMessageDto(
     DateTime SentAtUtc,
     int ReadByCount,
     int DeliveredCount = 0,
-    int RecipientCount = 0);
+    int RecipientCount = 0,
+    string? AttachmentId = null,
+    string? AttachmentName = null,
+    long AttachmentSize = 0,
+    string? AttachmentContentType = null);
+
+/// <summary>A file stored on disk under the attachment root and linked to one chat message.</summary>
+public sealed record ChatAttachmentInfo(
+    string AttachmentId,
+    string ConversationId,
+    string FileName,
+    string ContentType,
+    long SizeBytes,
+    string StoragePath);
 
 public sealed record MarkReadRequest(long LastMessageId);
 

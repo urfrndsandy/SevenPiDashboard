@@ -310,7 +310,8 @@ public partial class MainWindow : Window
 
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            var preview = message.Body.Length > 100 ? message.Body[..97] + "…" : message.Body;
+            var text = message.PreviewText;
+            var preview = text.Length > 100 ? text[..97] + "…" : text;
             ShowToast("New chat message", message.SenderDisplayName + ": " + preview, ToastTone.Default, "Open Chat",
                 () => _ = OpenChatMessageAsync(message.ConversationId), clickAnywhere: true);
         }));

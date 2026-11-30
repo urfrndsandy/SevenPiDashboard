@@ -14,6 +14,8 @@ public sealed class ChatConfiguration
     public string EmployeeDatabaseSecretPath { get; } = Environment.GetEnvironmentVariable("SEVENPI_CHAT_EMPLOYEE_DB_SECRET") ?? EmployeeSecretPath;
     public int MaxMessageLength { get; } = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_CHAT_MAX_MESSAGE_LENGTH"), out var value) ? Math.Clamp(value, 256, 12000) : 4000;
     public int MessageHistoryPageSize { get; } = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_CHAT_HISTORY_PAGE_SIZE"), out var pageSize) ? Math.Clamp(pageSize, 20, 200) : 100;
+    public string AttachmentRoot { get; } = Environment.GetEnvironmentVariable("SEVENPI_CHAT_ATTACHMENTS") ?? @"C:\ProgramData\SevenPi\ChatAttachments";
+    public long MaxAttachmentBytes { get; } = long.TryParse(Environment.GetEnvironmentVariable("SEVENPI_CHAT_MAX_ATTACHMENT_MB"), out var attachmentMb) ? Math.Clamp(attachmentMb, 1, 200) * 1024 * 1024 : 25L * 1024 * 1024;
     public int SessionHours { get; } = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_CHAT_SESSION_HOURS"), out var hours) ? Math.Clamp(hours, 1, 72) : 12;
 
     public string LoadChatConnectionString()

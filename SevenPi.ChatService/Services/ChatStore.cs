@@ -57,6 +57,23 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     KEY ix_chat_messages_conversation (conversation_id, message_id),
     CONSTRAINT fk_chat_message_conversation FOREIGN KEY (conversation_id)
         REFERENCES chat_conversations(conversation_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+            // Attachments live in their own table (one per message) because the app account can
+            // CREATE tables but cannot ALTER chat_messages.
+            @"
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    attachment_id CHAR(36) NOT NULL PRIMARY KEY,
+    message_id BIGINT UNSIGNED NOT NULL,
+    conversation_id CHAR(36) NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    content_type VARCHAR(127) NOT NULL,
+    size_bytes BIGINT UNSIGNED NOT NULL,
+    storage_path VARCHAR(400) NOT NULL,
+    created_at_utc DATETIME(6) NOT NULL,
+    UNIQUE KEY uq_chat_attachment_message (message_id),
+    KEY ix_chat_attachments_conversation (conversation_id),
+    CONSTRAINT fk_chat_attachment_message FOREIGN KEY (message_id)
+        REFERENCES chat_messages(message_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
         };
 
@@ -198,7 +215,9 @@ SELECT c.conversation_id, c.conversation_type, COALESCE(c.title, '') AS title,
        COALESCE((SELECT GROUP_CONCAT(m.employee_id SEPARATOR ',')
                  FROM chat_conversation_members m
                  WHERE m.conversation_id = c.conversation_id AND m.employee_id <> @employeeId), '') AS participant_ids,
-       (SELECT msg.body FROM chat_messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message,
+       (SELECT CASE WHEN msg.body <> '' THEN msg.body
+                    ELSE CONCAT('📎 ', COALESCE((SELECT att.file_name FROM chat_attachments att WHERE att.message_id = msg.message_id LIMIT 1), 'Attachment')) END
+        FROM chat_messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message,
        (SELECT msg.sent_at_utc FROM chat_messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message_at,
        (SELECT COUNT(*) FROM chat_messages unread
         WHERE unread.conversation_id = c.conversation_id
@@ -345,6 +364,7 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
             : "receivers.last_read_message_id >= msg.message_id";
         var query = (beforeMessageId.HasValue
             ? @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name, msg.body, msg.sent_at_utc,
+                       att.attachment_id, att.file_name AS attachment_name, att.size_bytes AS attachment_size, att.content_type AS attachment_type,
                        (SELECT COUNT(*) FROM chat_conversation_members readers
                         WHERE readers.conversation_id = msg.conversation_id
                           AND readers.employee_id <> msg.sender_employee_id
@@ -357,9 +377,11 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                         WHERE recipients.conversation_id = msg.conversation_id
                           AND recipients.employee_id <> msg.sender_employee_id) AS recipient_count
                 FROM chat_messages msg
+                LEFT JOIN chat_attachments att ON att.message_id = msg.message_id
                 WHERE msg.conversation_id = @conversationId AND msg.message_id < @beforeId
                 ORDER BY msg.message_id DESC LIMIT @pageSize;"
             : @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name, msg.body, msg.sent_at_utc,
+                       att.attachment_id, att.file_name AS attachment_name, att.size_bytes AS attachment_size, att.content_type AS attachment_type,
                        (SELECT COUNT(*) FROM chat_conversation_members readers
                         WHERE readers.conversation_id = msg.conversation_id
                           AND readers.employee_id <> msg.sender_employee_id
@@ -372,6 +394,7 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                         WHERE recipients.conversation_id = msg.conversation_id
                           AND recipients.employee_id <> msg.sender_employee_id) AS recipient_count
                 FROM chat_messages msg
+                LEFT JOIN chat_attachments att ON att.message_id = msg.message_id
                 WHERE msg.conversation_id = @conversationId
                 ORDER BY msg.message_id DESC LIMIT @pageSize;").Replace("{DeliveredExpression}", deliveredExpression);
 
@@ -396,7 +419,11 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                 DateTime.SpecifyKind(reader.GetDateTime(reader.GetOrdinal("sent_at_utc")), DateTimeKind.Utc),
                 Convert.ToInt32(reader["read_by_count"]),
                 Convert.ToInt32(reader["delivered_count"]),
-                Convert.ToInt32(reader["recipient_count"])));
+                Convert.ToInt32(reader["recipient_count"]),
+                NullIfEmpty(ReadString(reader, "attachment_id")),
+                NullIfEmpty(ReadString(reader, "attachment_name")),
+                reader["attachment_size"] == DBNull.Value ? 0 : Convert.ToInt64(reader["attachment_size"]),
+                NullIfEmpty(ReadString(reader, "attachment_type"))));
         }
 
         messages.Reverse();
@@ -407,14 +434,16 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
         string conversationId,
         SessionIdentity sender,
         string body,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChatAttachmentInfo? attachment = null)
     {
-        if (string.IsNullOrWhiteSpace(body))
+        // A file can be sent on its own; text-only messages need some text.
+        if (string.IsNullOrWhiteSpace(body) && attachment == null)
         {
             throw new ArgumentException("Enter a message before sending.", nameof(body));
         }
 
-        var content = body.Trim();
+        var content = (body ?? string.Empty).Trim();
         if (content.Length > configuration.MaxMessageLength)
         {
             throw new ArgumentException($"Messages are limited to {configuration.MaxMessageLength} characters.", nameof(body));
@@ -443,6 +472,33 @@ WHERE EXISTS (
             }
 
             id = command.LastInsertedId;
+        }
+
+        if (attachment != null)
+        {
+            await using var attach = new MySqlCommand(@"
+INSERT INTO chat_attachments (attachment_id, message_id, conversation_id, file_name, content_type, size_bytes, storage_path, created_at_utc)
+VALUES (@attachmentId, @messageId, @conversationId, @fileName, @contentType, @size, @path, @createdAt);", connection);
+            attach.Parameters.AddWithValue("@attachmentId", attachment.AttachmentId);
+            attach.Parameters.AddWithValue("@messageId", id);
+            attach.Parameters.AddWithValue("@conversationId", conversationId);
+            attach.Parameters.AddWithValue("@fileName", attachment.FileName);
+            attach.Parameters.AddWithValue("@contentType", attachment.ContentType);
+            attach.Parameters.AddWithValue("@size", attachment.SizeBytes);
+            attach.Parameters.AddWithValue("@path", attachment.StoragePath);
+            attach.Parameters.AddWithValue("@createdAt", sentAt);
+            try
+            {
+                await attach.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch
+            {
+                // Do not leave a blank message behind if the attachment row could not be written.
+                await using var undo = new MySqlCommand("DELETE FROM chat_messages WHERE message_id = @messageId;", connection);
+                undo.Parameters.AddWithValue("@messageId", id);
+                await undo.ExecuteNonQueryAsync(CancellationToken.None);
+                throw;
+            }
         }
 
         // Recipients whose dashboard is connected right now receive this message over the hub
@@ -475,8 +531,41 @@ WHERE conversation_id = @conversationId AND employee_id = @employeeId;", connect
             await delivered.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        return new ChatMessageDto(id, conversationId, sender.EmployeeId, sender.DisplayName, content, sentAt, 0, deliveredNow.Count, recipients.Count);
+        return new ChatMessageDto(
+            id, conversationId, sender.EmployeeId, sender.DisplayName, content, sentAt, 0, deliveredNow.Count, recipients.Count,
+            attachment?.AttachmentId, attachment?.FileName, attachment?.SizeBytes ?? 0, attachment?.ContentType);
     }
+
+    /// <summary>Returns the attachment only if the employee is a member of its conversation.</summary>
+    public async Task<ChatAttachmentInfo?> GetAttachmentForMemberAsync(string attachmentId, string employeeId, CancellationToken cancellationToken)
+    {
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new MySqlCommand(@"
+SELECT att.attachment_id, att.conversation_id, att.file_name, att.content_type, att.size_bytes, att.storage_path
+FROM chat_attachments att
+JOIN chat_conversation_members mem
+  ON mem.conversation_id = att.conversation_id AND mem.employee_id = @employeeId
+WHERE att.attachment_id = @attachmentId
+LIMIT 1;", connection);
+        command.Parameters.AddWithValue("@attachmentId", attachmentId);
+        command.Parameters.AddWithValue("@employeeId", employeeId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new ChatAttachmentInfo(
+            ReadString(reader, "attachment_id"),
+            ReadString(reader, "conversation_id"),
+            ReadString(reader, "file_name"),
+            ReadString(reader, "content_type"),
+            Convert.ToInt64(reader["size_bytes"]),
+            ReadString(reader, "storage_path"));
+    }
+
+    private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
 
     public async Task<ChatReadReceiptDto?> MarkReadAsync(
         string conversationId,
