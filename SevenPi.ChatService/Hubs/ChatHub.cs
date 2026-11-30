@@ -92,6 +92,49 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
         }
     }
 
+    // One buzz per sender per conversation every 15 seconds, so it can't be used to spam someone.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> LastBuzzUtc = new();
+    private static readonly TimeSpan BuzzCooldown = TimeSpan.FromSeconds(15);
+
+    public async Task<ChatBuzzResultDto> Buzz(string conversationId)
+    {
+        var user = CurrentUser();
+        if (!Guid.TryParse(conversationId, out var id) || !await store.IsMemberAsync(id.ToString("D"), user.EmployeeId, Context.ConnectionAborted))
+        {
+            throw new HubException("You are not a member of this conversation.");
+        }
+
+        var key = user.EmployeeId + "|" + id.ToString("D");
+        var now = DateTime.UtcNow;
+        if (LastBuzzUtc.TryGetValue(key, out var last) && now - last < BuzzCooldown)
+        {
+            var wait = (int)Math.Ceiling((BuzzCooldown - (now - last)).TotalSeconds);
+            throw new HubException($"You just buzzed. Wait {wait} seconds before buzzing again.");
+        }
+
+        LastBuzzUtc[key] = now;
+        if (LastBuzzUtc.Count > 5000)
+        {
+            foreach (var stale in LastBuzzUtc.Where(pair => now - pair.Value > BuzzCooldown).Select(pair => pair.Key).ToList())
+            {
+                LastBuzzUtc.TryRemove(stale, out _);
+            }
+        }
+
+        var others = await store.GetOtherMemberIdsAsync(id.ToString("D"), user.EmployeeId, Context.ConnectionAborted);
+        var online = others.Where(presence.IsOnline).ToList();
+        if (online.Count > 0)
+        {
+            await Clients.Groups(online.Select(UserGroup).ToList()).SendAsync(
+                "Buzz",
+                new ChatBuzzDto(id.ToString("D"), user.EmployeeId, user.DisplayName, DateTimeOffset.UtcNow),
+                Context.ConnectionAborted);
+        }
+
+        logger.LogInformation("Employee {EmployeeId} buzzed conversation {ConversationId} ({Online} online).", user.EmployeeId, id, online.Count);
+        return new ChatBuzzResultDto(online.Count, others.Count - online.Count);
+    }
+
     public async Task StartTyping(string conversationId)
     {
         var user = CurrentUser();

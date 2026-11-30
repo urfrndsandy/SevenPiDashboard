@@ -49,6 +49,12 @@ public sealed record MarkReadRequest(long LastMessageId);
 
 public sealed record ChatTypingDto(string ConversationId, string EmployeeId, string DisplayName);
 
+/// <summary>"Get attention" buzz: pops the chat up on the recipients' screens.</summary>
+public sealed record ChatBuzzDto(string ConversationId, string SenderEmployeeId, string SenderDisplayName, DateTimeOffset SentAtUtc);
+
+/// <summary>How many recipients were online to receive a buzz, and how many were offline.</summary>
+public sealed record ChatBuzzResultDto(int Delivered, int Offline);
+
 public sealed record ChatReadReceiptDto(string ConversationId, string EmployeeId, string DisplayName, long LastReadMessageId);
 
 public sealed record ChatDeliveryReceiptDto(string ConversationId, string EmployeeId, long LastDeliveredMessageId);

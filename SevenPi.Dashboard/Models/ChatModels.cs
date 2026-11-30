@@ -55,6 +55,10 @@ public sealed record ChatReadReceipt(string ConversationId, string EmployeeId, s
 
 public sealed record ChatDeliveryReceipt(string ConversationId, string EmployeeId, long LastDeliveredMessageId);
 
+public sealed record ChatBuzz(string ConversationId, string SenderEmployeeId, string SenderDisplayName, DateTimeOffset SentAtUtc);
+
+public sealed record ChatBuzzResult(int Delivered, int Offline);
+
 public sealed record CreateChatConversation(bool IsGroup, string? Title, IReadOnlyList<string> MemberEmployeeIds);
 
 public sealed record ChatCreatedConversation(string ConversationId);

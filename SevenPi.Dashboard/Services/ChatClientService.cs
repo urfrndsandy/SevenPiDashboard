@@ -66,6 +66,7 @@ public sealed class ChatClientService : IAsyncDisposable
     public event Action<ChatTyping>? TypingStopped;
     public event Action<ChatReadReceipt>? ReadReceipt;
     public event Action<ChatDeliveryReceipt>? DeliveryReceipt;
+    public event Action<ChatBuzz>? BuzzReceived;
     public event Action<string?>? ConnectionStateChanged;
 
     public async Task AuthenticateAsync(string userName, string password, CancellationToken cancellationToken = default)
@@ -276,6 +277,15 @@ public sealed class ChatClientService : IAsyncDisposable
     public Task StartTypingAsync(string conversationId, CancellationToken cancellationToken = default) =>
         InvokeHubAsync("StartTyping", cancellationToken, conversationId);
 
+    /// <summary>Pops this chat up on the other members' screens (with a shake and a sound).</summary>
+    public async Task<ChatBuzzResult> BuzzAsync(string conversationId, CancellationToken cancellationToken = default)
+    {
+        ChatBuzzResult? result = null;
+        await InvokeHubCoreAsync(async connection =>
+            result = await connection.InvokeAsync<ChatBuzzResult>("Buzz", conversationId, cancellationToken), cancellationToken);
+        return result ?? new ChatBuzzResult(0, 0);
+    }
+
     public Task StopTypingAsync(string conversationId, CancellationToken cancellationToken = default) =>
         InvokeHubAsync("StopTyping", cancellationToken, conversationId);
 
@@ -348,6 +358,7 @@ public sealed class ChatClientService : IAsyncDisposable
         connection.On<ChatTyping>("TypingStopped", typing => TypingStopped?.Invoke(typing));
         connection.On<ChatReadReceipt>("ReadReceipt", receipt => ReadReceipt?.Invoke(receipt));
         connection.On<ChatDeliveryReceipt>("DeliveryReceipt", receipt => DeliveryReceipt?.Invoke(receipt));
+        connection.On<ChatBuzz>("Buzz", buzz => BuzzReceived?.Invoke(buzz));
         connection.Reconnecting += error =>
         {
             ConnectionStateChanged?.Invoke("Reconnecting to chat…");
@@ -440,7 +451,19 @@ public sealed class ChatClientService : IAsyncDisposable
         _ => TimeSpan.FromSeconds(60)
     };
 
-    private async Task InvokeHubAsync(string methodName, CancellationToken cancellationToken, params object?[] arguments)
+    private Task InvokeHubAsync(string methodName, CancellationToken cancellationToken, params object?[] arguments)
+    {
+        return InvokeHubCoreAsync(Invoke, cancellationToken);
+
+        Task Invoke(HubConnection target) => methodName switch
+        {
+            "SendMessage" => target.InvokeAsync(methodName, (string)arguments[0]!, (string)arguments[1]!, cancellationToken),
+            "StartTyping" or "StopTyping" => target.InvokeAsync(methodName, (string)arguments[0]!, cancellationToken),
+            _ => throw new InvalidOperationException($"Unsupported chat hub method: {methodName}.")
+        };
+    }
+
+    private async Task InvokeHubCoreAsync(Func<HubConnection, Task> invoke, CancellationToken cancellationToken)
     {
         await _hubInvokeLock.WaitAsync(cancellationToken);
         try
@@ -449,26 +472,19 @@ public sealed class ChatClientService : IAsyncDisposable
             var connection = _hubConnection ?? throw new InvalidOperationException("The chat connection is not available.");
             try
             {
-                await Invoke(connection);
+                await invoke(connection);
             }
             catch (InvalidOperationException ex) when (IsInactiveConnectionError(ex))
             {
                 await RecreateHubConnectionAsync(cancellationToken);
                 var recoveredConnection = _hubConnection ?? throw new InvalidOperationException("The chat connection could not be restored.");
-                await Invoke(recoveredConnection);
+                await invoke(recoveredConnection);
             }
         }
         finally
         {
             _hubInvokeLock.Release();
         }
-
-        Task Invoke(HubConnection target) => methodName switch
-        {
-            "SendMessage" => target.InvokeAsync(methodName, (string)arguments[0]!, (string)arguments[1]!, cancellationToken),
-            "StartTyping" or "StopTyping" => target.InvokeAsync(methodName, (string)arguments[0]!, cancellationToken),
-            _ => throw new InvalidOperationException($"Unsupported chat hub method: {methodName}.")
-        };
     }
 
     private async Task RecreateHubConnectionAsync(CancellationToken cancellationToken)

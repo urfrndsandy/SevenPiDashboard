@@ -239,6 +239,7 @@ public partial class ChatWindow : Window
                 _currentConversation = conversation;
                 ConversationTitleText.Text = conversation.Title;
                 UpdateConversationStatus(conversation);
+                FocusComposer();
             }
             else
             {
@@ -277,6 +278,42 @@ public partial class ChatWindow : Window
         {
             await ActivateConversationAsync(target);
         }
+
+        FocusComposer();
+    }
+
+    /// <summary>Put the caret in the message box so the user can type straight away.</summary>
+    private void FocusComposer()
+    {
+        if (ConversationPane.Visibility != Visibility.Visible || _currentConversation == null)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (MessageInput.IsVisible && MessageInput.IsEnabled)
+            {
+                MessageInput.Focus();
+                Keyboard.Focus(MessageInput);
+            }
+        }), DispatcherPriority.Input);
+    }
+
+    // Clicking anywhere in the open chat (messages, header, empty space) goes back to typing,
+    // except when the click was in another text field such as the emoji search box.
+    private void ConversationPane_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        for (var element = e.OriginalSource as DependencyObject; element != null;
+             element = element is Visual ? VisualTreeHelper.GetParent(element) : LogicalTreeHelper.GetParent(element))
+        {
+            if (element is System.Windows.Controls.Primitives.TextBoxBase or System.Windows.Controls.Primitives.ScrollBar)
+            {
+                return;
+            }
+        }
+
+        FocusComposer();
     }
 
     private async Task ActivateConversationAsync(ChatConversation conversation)
@@ -292,7 +329,9 @@ public partial class ChatWindow : Window
         EmptyState.Visibility = Visibility.Collapsed;
         ConversationPane.Visibility = Visibility.Visible;
         TypingText.Text = string.Empty;
+        FocusComposer();
         await LoadMessagesAsync(conversation);
+        FocusComposer();
     }
 
     private void CloseChatTab_Click(object sender, RoutedEventArgs e)
@@ -796,6 +835,12 @@ public partial class ChatWindow : Window
 
     private async void ChatWindow_Activated(object? sender, EventArgs e)
     {
+        // Coming back to the chat window: ready to type, unless the user was in another text field.
+        if (Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase focused || ReferenceEquals(focused, MessageInput))
+        {
+            FocusComposer();
+        }
+
         var conversation = _currentConversation;
         if (conversation == null || Messages.Count == 0)
         {
@@ -804,7 +849,13 @@ public partial class ChatWindow : Window
 
         try
         {
-            await _chat.MarkReadAsync(conversation.Id, Messages[^1].Id);
+            var lastStored = Messages.LastOrDefault(item => !item.IsSystem);
+            if (lastStored == null)
+            {
+                return;
+            }
+
+            await _chat.MarkReadAsync(conversation.Id, lastStored.Id);
             await RefreshConversationsAsync(conversation.Id);
         }
         catch
@@ -1225,7 +1276,6 @@ public partial class ChatWindow : Window
             return;
         }
 
-        var conversation = _currentConversation;
         BitmapSource? snip;
         var wasVisible = IsVisible;
         try
@@ -1259,7 +1309,7 @@ public partial class ChatWindow : Window
         }
 
         var editor = new SketchEditorWindow(snip) { Owner = this };
-        if (editor.ShowDialog() == true && editor.ResultPng is { Length: > 0 } png && ReferenceEquals(conversation, _currentConversation))
+        if (editor.ShowDialog() == true && editor.ResultPng is { Length: > 0 } png && _currentConversation != null)
         {
             AddPending(new PendingAttachment
             {
@@ -1273,6 +1323,78 @@ public partial class ChatWindow : Window
 
         Activate();
         MessageInput.Focus();
+    }
+
+    // ---------------------------------------------------------------- buzz ("get attention")
+
+    private async void BuzzButton_Click(object sender, RoutedEventArgs e)
+    {
+        var conversation = _currentConversation;
+        if (conversation == null)
+        {
+            return;
+        }
+
+        BuzzButton.IsEnabled = false;
+        try
+        {
+            var result = await _chat.BuzzAsync(conversation.Id);
+            if (!IsCurrentConversation(conversation.Id))
+            {
+                return;
+            }
+
+            if (result.Delivered == 0)
+            {
+                AddNotice(conversation.IsGroup
+                    ? "📢 Nobody in this group is online to get your buzz"
+                    : $"📢 {conversation.Title} is offline, so the buzz was not delivered");
+            }
+            else
+            {
+                AddNotice(conversation.IsGroup
+                    ? $"📢 You requested attention from {result.Delivered} online member{(result.Delivered == 1 ? string.Empty : "s")}"
+                    : $"📢 You requested {conversation.Title}'s attention");
+            }
+        }
+        catch (Exception ex)
+        {
+            ConversationStatusText.Text = HubErrorText(ex);
+        }
+        finally
+        {
+            // Matches the server's cooldown so the button can't be hammered.
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            BuzzButton.IsEnabled = true;
+        }
+    }
+
+    private static string HubErrorText(Exception ex)
+    {
+        const string marker = "HubException: ";
+        var index = ex.Message.IndexOf(marker, StringComparison.Ordinal);
+        return index >= 0 ? ex.Message[(index + marker.Length)..] : "Could not send the buzz: " + ex.Message;
+    }
+
+    // Refreshing the conversation list swaps in new conversation objects, so compare by id.
+    private bool IsCurrentConversation(string conversationId) =>
+        _currentConversation?.Id.Equals(conversationId, StringComparison.OrdinalIgnoreCase) == true;
+
+    private void AddNotice(string text)
+    {
+        Messages.Add(ChatMessageItem.Notice(text));
+        ScrollMessagesToEnd();
+    }
+
+    /// <summary>Someone buzzed this conversation: bring the chat to the front, shake it, play a sound and flash the taskbar.</summary>
+    public void ShowBuzz(ChatBuzz buzz)
+    {
+        if (_currentConversation?.Id.Equals(buzz.ConversationId, StringComparison.OrdinalIgnoreCase) == true)
+        {
+            AddNotice($"📢 {buzz.SenderDisplayName} is requesting your attention");
+        }
+
+        ChatAttention.Grab(this);
     }
 
     // ---------------------------------------------------------------- emoji

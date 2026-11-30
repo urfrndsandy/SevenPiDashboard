@@ -3,7 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:emoji="clr-namespace:Emoji.Wpf;assembly=Emoji.Wpf"
              xmlns:local="clr-namespace:SevenPi.Dashboard"
-             Width="352" Height="360">
+             Width="352" Height="360" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="PickerBoolToVis" />
 
@@ -135,10 +135,13 @@
 
             <!-- Skin tone chooser (right-click an emoji with a small corner mark) -->
             <Popup x:Name="TonePopup" StaysOpen="False" Placement="Top" AllowsTransparency="True">
-                <Border Background="White" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="4" Margin="4">
-                    <Border.Effect>
-                        <DropShadowEffect BlurRadius="10" ShadowDepth="1" Opacity="0.25" />
-                    </Border.Effect>
+                <Grid Margin="4">
+                    <Border Background="White" CornerRadius="8">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="10" ShadowDepth="1" Opacity="0.25" />
+                        </Border.Effect>
+                    </Border>
+                <Border Background="White" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="4">
                     <ItemsControl x:Name="ToneList">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>
@@ -154,6 +157,7 @@
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
                 </Border>
+                </Grid>
             </Popup>
         </Grid>
     </Border>

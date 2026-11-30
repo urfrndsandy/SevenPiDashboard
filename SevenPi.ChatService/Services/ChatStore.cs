@@ -327,6 +327,25 @@ VALUES (@conversationId, @employeeId, @displayName, @joinedAt);", connection, tr
         }
     }
 
+    public async Task<IReadOnlyList<string>> GetOtherMemberIdsAsync(string conversationId, string employeeId, CancellationToken cancellationToken)
+    {
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new MySqlCommand(@"
+SELECT employee_id FROM chat_conversation_members
+WHERE conversation_id = @conversationId AND employee_id <> @employeeId;", connection);
+        command.Parameters.AddWithValue("@conversationId", conversationId);
+        command.Parameters.AddWithValue("@employeeId", employeeId);
+        var ids = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            ids.Add(ReadString(reader, "employee_id"));
+        }
+
+        return ids;
+    }
+
     public async Task<bool> IsMemberAsync(string conversationId, string employeeId, CancellationToken cancellationToken)
     {
         await using var connection = new MySqlConnection(ConnectionString);

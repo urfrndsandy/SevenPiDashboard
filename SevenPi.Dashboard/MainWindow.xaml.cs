@@ -60,6 +60,7 @@ public partial class MainWindow : Window
         _updateService = new DashboardUpdateService(settings);
         _chatClient = new ChatClientService();
         _chatClient.MessageReceived += ChatClient_MessageReceived;
+        _chatClient.BuzzReceived += ChatClient_BuzzReceived;
         _usbDriveMonitor.DriveArrived += UsbDriveMonitor_DriveArrived;
         _usbDriveMonitor.DriveRemoved += UsbDriveMonitor_DriveRemoved;
         _viewModel = new MainViewModel(
@@ -314,6 +315,29 @@ public partial class MainWindow : Window
             var preview = text.Length > 100 ? text[..97] + "…" : text;
             ShowToast("New chat message", message.SenderDisplayName + ": " + preview, ToastTone.Default, "Open Chat",
                 () => _ = OpenChatMessageAsync(message.ConversationId), clickAnywhere: true);
+        }));
+    }
+
+    // Someone pressed "get attention": open that chat and pull it in front of everything.
+    private void ChatClient_BuzzReceived(ChatBuzz buzz)
+    {
+        if (_viewModel.CurrentUser == null || buzz.SenderEmployeeId == _viewModel.CurrentUser.EmployeeId)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            await OpenChatMessageAsync(buzz.ConversationId);
+            if (_chatWindow != null && _chatWindow.IsConversationOpen(buzz.ConversationId))
+            {
+                _chatWindow.ShowBuzz(buzz);
+            }
+            else
+            {
+                ShowToast("📢 " + buzz.SenderDisplayName, "is requesting your attention.", ToastTone.Warning, "Open Chat",
+                    () => _ = OpenChatMessageAsync(buzz.ConversationId), clickAnywhere: true);
+            }
         }));
     }
 
@@ -704,6 +728,7 @@ public partial class MainWindow : Window
         _notifyIcon.Dispose();
         _usbDriveMonitor.Dispose();
         _chatClient.MessageReceived -= ChatClient_MessageReceived;
+        _chatClient.BuzzReceived -= ChatClient_BuzzReceived;
         _ = _chatClient.DisposeAsync();
         SystemEvents.SessionEnding -= SystemEvents_SessionEnding;
     }

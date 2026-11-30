@@ -4,7 +4,8 @@
         xmlns:emoji="clr-namespace:Emoji.Wpf;assembly=Emoji.Wpf"
         xmlns:local="clr-namespace:SevenPi.Dashboard"
         Title="7Pi Messenger" Height="760" Width="1180" MinHeight="600" MinWidth="900"
-        WindowStartupLocation="CenterOwner" Background="#F6F8FB" ResizeMode="CanResizeWithGrip">
+        WindowStartupLocation="CenterOwner" Background="#F6F8FB" ResizeMode="CanResizeWithGrip"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
     <Window.Resources>
         <SolidColorBrush x:Key="ChatInk" Color="#17202A" />
         <SolidColorBrush x:Key="ChatMuted" Color="#667085" />
@@ -212,7 +213,7 @@
             </Grid>
 
             <Border x:Name="ConversationPane" Visibility="Collapsed" Background="White" CornerRadius="8" BorderBrush="{StaticResource ChatLine}" BorderThickness="1"
-                    AllowDrop="True" DragOver="ConversationPane_DragOver" Drop="ConversationPane_Drop">
+                    AllowDrop="True" DragOver="ConversationPane_DragOver" Drop="ConversationPane_Drop" PreviewMouseLeftButtonUp="ConversationPane_PreviewMouseLeftButtonUp">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -231,8 +232,8 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- WhatsApp-style thread: others on the left (white), me on the right (green). -->
-                    <ListBox x:Name="MessageList" Grid.Row="1" ItemsSource="{Binding Messages}" BorderThickness="0" Background="#EFEAE2"
+                    <!-- WhatsApp-style thread: others on the left (grey), me on the right (green), on a white background. -->
+                    <ListBox x:Name="MessageList" Grid.Row="1" ItemsSource="{Binding Messages}" BorderThickness="0" Background="White"
                              ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              VirtualizingPanel.ScrollUnit="Pixel" Padding="10,6">
                         <ListBox.ItemContainerStyle>
@@ -251,22 +252,25 @@
                         </ListBox.ItemContainerStyle>
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <Border MaxWidth="480" Margin="0,1" Padding="7,3,7,3" CornerRadius="7">
+                                <Border MaxWidth="480" Margin="0,1" Padding="7,3,7,3" CornerRadius="7" BorderBrush="#260B141A" BorderThickness="0,0,0,1">
                                     <Border.Style>
                                         <Style TargetType="Border">
                                             <Setter Property="HorizontalAlignment" Value="Left" />
-                                            <Setter Property="Background" Value="White" />
+                                            <Setter Property="Background" Value="#F0F2F5" />
                                             <Style.Triggers>
                                                 <DataTrigger Binding="{Binding IsMine}" Value="True">
                                                     <Setter Property="HorizontalAlignment" Value="Right" />
                                                     <Setter Property="Background" Value="#D9FDD3" />
                                                 </DataTrigger>
+                                                <!-- "Requested your attention" notices sit centred, like WhatsApp's date chips. -->
+                                                <DataTrigger Binding="{Binding IsSystem}" Value="True">
+                                                    <Setter Property="HorizontalAlignment" Value="Center" />
+                                                    <Setter Property="Background" Value="#FFF3C4" />
+                                                    <Setter Property="Margin" Value="0,4" />
+                                                </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
                                     </Border.Style>
-                                    <Border.Effect>
-                                        <DropShadowEffect BlurRadius="1.5" ShadowDepth="0.6" Direction="270" Opacity="0.13" Color="#0B141A" />
-                                    </Border.Effect>
                                     <StackPanel>
                                         <TextBlock Text="{Binding SenderDisplayName}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource ChatBrand}"
                                                    Visibility="{Binding ShowSender, Converter={StaticResource BoolToVis}}" />
@@ -383,6 +387,7 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
@@ -390,7 +395,9 @@
                             <Button Grid.Column="1" Content="📎" Style="{StaticResource ComposerIconButton}" Click="AttachButton_Click" ToolTip="Send files (or drag them here)" />
                             <Button x:Name="SnipButton" Grid.Column="2" Content="✂" Style="{StaticResource ComposerIconButton}" Click="SnipButton_Click"
                                     ToolTip="Snip &amp; Sketch: capture part of the screen, draw on it and share it" />
-                            <Border Grid.Column="3" MinHeight="34" Margin="4,0,0,0" Padding="6,0" Background="White" CornerRadius="8"
+                            <Button x:Name="BuzzButton" Grid.Column="3" Content="📢" Style="{StaticResource ComposerIconButton}" Click="BuzzButton_Click"
+                                    ToolTip="Get their attention: pops this chat up on their screen with a buzz" />
+                            <Border Grid.Column="4" MinHeight="34" Margin="4,0,0,0" Padding="6,0" Background="White" CornerRadius="8"
                                     BorderBrush="{StaticResource ChatLine}" BorderThickness="1" Cursor="IBeam"
                                     MouseLeftButtonDown="MessageInputBorder_MouseLeftButtonDown">
                                 <TextBox x:Name="MessageInput" MaxHeight="100" MaxLength="4000" Margin="0,6" VerticalAlignment="Center"
@@ -398,19 +405,22 @@
                                          FontSize="13" PreviewKeyDown="MessageInput_PreviewKeyDown" TextChanged="MessageInput_TextChanged"
                                          ToolTip="Enter to send, Shift+Enter for a new line, Ctrl+V pastes screenshots" />
                             </Border>
-                            <Button x:Name="SendButton" Grid.Column="4" Content="Send" MinWidth="64" Height="34" Margin="6,0,0,0" VerticalAlignment="Bottom"
+                            <Button x:Name="SendButton" Grid.Column="5" Content="Send" MinWidth="64" Height="34" Margin="6,0,0,0" VerticalAlignment="Bottom"
                                     Background="{StaticResource ChatBrand}" Foreground="White" BorderThickness="0" FontWeight="SemiBold"
                                     Click="Send_Click" />
                         </Grid>
 
                         <Popup x:Name="EmojiPopup" PlacementTarget="{Binding ElementName=EmojiButton}" Placement="Top" StaysOpen="False"
                                AllowsTransparency="True" PopupAnimation="Fade">
-                            <Border Margin="6">
-                                <Border.Effect>
-                                    <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.2" />
-                                </Border.Effect>
+                            <Grid Margin="6">
+                                <!-- Shadow on its own layer: an Effect on the picker itself would blur its text. -->
+                                <Border Background="White" CornerRadius="10">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.2" />
+                                    </Border.Effect>
+                                </Border>
                                 <local:EmojiPicker x:Name="EmojiPickerPanel" EmojiPicked="EmojiPickerPanel_EmojiPicked" />
-                            </Border>
+                            </Grid>
                         </Popup>
                     </Grid>
                 </Grid>

@@ -4,11 +4,16 @@
         xmlns:emoji="clr-namespace:Emoji.Wpf;assembly=Emoji.Wpf"
         Title="7Pi Dashboard Notification" Height="156" Width="430"
         WindowStyle="None" ResizeMode="NoResize" ShowActivated="False" ShowInTaskbar="False"
-        Topmost="True" Background="Transparent" AllowsTransparency="True">
-    <Border x:Name="RootBorder" Background="#FFFFFF" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="0">
+        Topmost="True" Background="Transparent" AllowsTransparency="True"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+    <Grid>
+    <!-- Shadow on its own layer so the notification text stays sharp. -->
+    <Border Background="#FFFFFF" CornerRadius="8">
         <Border.Effect>
             <DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity="0.22" Color="#12263F" />
         </Border.Effect>
+    </Border>
+    <Border x:Name="RootBorder" Background="#FFFFFF" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="0">
         <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="6" />
@@ -40,4 +45,5 @@
             </Grid>
         </Grid>
     </Border>
+    </Grid>
 </Window>

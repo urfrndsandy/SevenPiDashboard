@@ -17,8 +17,13 @@ public sealed record ChatMessageItem(
     long AttachmentSize = 0,
     string? AttachmentContentType = null,
     bool ShowSender = false,
-    ImageSource? Thumbnail = null)
+    ImageSource? Thumbnail = null,
+    bool IsSystem = false)
 {
+    /// <summary>A local notice (e.g. "Aldrin requested your attention"), not a stored message.</summary>
+    public static ChatMessageItem Notice(string text) =>
+        new(0, string.Empty, string.Empty, text, DateTime.Now.ToString("HH:mm"), false, 0, IsSystem: true);
+
     public bool HasBody => !string.IsNullOrEmpty(Body);
     public bool HasAttachment => !string.IsNullOrEmpty(AttachmentId);
     public bool IsImage => HasAttachment && ChatFileTypes.IsPreviewableImage(AttachmentContentType);

@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="7Pi Snip &amp; Sketch" Width="900" Height="640" MinWidth="820" MinHeight="380"
         WindowStartupLocation="CenterOwner" Background="#F0F2F5" ShowInTaskbar="True"
-        PreviewKeyDown="Window_PreviewKeyDown">
+        PreviewKeyDown="Window_PreviewKeyDown" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
     <Window.Resources>
         <Style x:Key="ToolButton" TargetType="RadioButton">
             <Setter Property="GroupName" Value="Tools" />
@@ -122,9 +122,6 @@
         <!-- Canvas: screenshot with drawings on top, scaled down to fit when large -->
         <Viewbox Grid.Row="1" Margin="12" Stretch="Uniform" StretchDirection="DownOnly">
             <Border BorderBrush="#C0C6CC" BorderThickness="1" Background="White">
-                <Border.Effect>
-                    <DropShadowEffect BlurRadius="10" ShadowDepth="1" Opacity="0.2" />
-                </Border.Effect>
                 <Grid x:Name="Surface" ClipToBounds="True">
                     <Image x:Name="ShotImage" Stretch="Fill" />
                     <InkCanvas x:Name="Ink" Background="Transparent" ClipToBounds="True"
