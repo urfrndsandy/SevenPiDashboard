@@ -67,6 +67,10 @@
                         <TextBlock Text="SELECTED DAY" Foreground="{StaticResource BrandBrush}" FontSize="12" FontWeight="Bold" />
                         <TextBlock x:Name="SelectedDayTitle" Foreground="{StaticResource InkBrush}" FontSize="22" FontWeight="Bold" TextWrapping="Wrap" />
                         <TextBlock x:Name="SelectedDayCount" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+                        <UniformGrid Columns="2" Margin="0,12,0,0">
+                            <Button Content="Assign Work" Style="{StaticResource IconButton}" Click="AssignSelectedShipment_Click" Margin="0,0,6,0" />
+                            <Button Content="Edit" Style="{StaticResource IconButton}" Click="EditSelectedShipment_Click" Margin="6,0,0,0" />
+                        </UniformGrid>
                     </StackPanel>
                     <ListBox x:Name="SelectedDayList" BorderThickness="0" Background="Transparent" Foreground="{StaticResource InkBrush}" MouseDoubleClick="SelectedDayList_MouseDoubleClick">
                         <ListBox.ItemTemplate>

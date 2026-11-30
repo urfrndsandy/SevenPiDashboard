@@ -159,6 +159,13 @@ public partial class ActiveWorkWindow : Window
         }
 
         var lastInputAt = GetLastInputTime();
+        if (lastInputAt < _activeSegmentStartedAt)
+        {
+            // A newly created work session must not inherit a stale or
+            // session-incompatible last-input value from Windows.
+            lastInputAt = _activeSegmentStartedAt;
+        }
+
         var idleDuration = DateTime.Now - lastInputAt;
         if (idleDuration >= IdlePauseDelay)
         {
@@ -294,13 +301,17 @@ public partial class ActiveWorkWindow : Window
     private static DateTime GetLastInputTime()
     {
         var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
-        if (!GetLastInputInfo(ref info))
+        if (!GetLastInputInfo(ref info) || info.Time == 0)
         {
             return DateTime.Now;
         }
 
-        var idleMilliseconds = Environment.TickCount64 - info.Time;
-        return DateTime.Now.AddMilliseconds(-Math.Max(idleMilliseconds, 0));
+        // GetLastInputInfo and Environment.TickCount both use the same wrapping
+        // 32-bit Windows tick counter. Unsigned subtraction preserves the real
+        // idle duration when that counter wraps after approximately 49.7 days.
+        var currentTick = unchecked((uint)Environment.TickCount);
+        var idleMilliseconds = unchecked(currentTick - info.Time);
+        return DateTime.Now.AddMilliseconds(-idleMilliseconds);
     }
 
     [StructLayout(LayoutKind.Sequential)]

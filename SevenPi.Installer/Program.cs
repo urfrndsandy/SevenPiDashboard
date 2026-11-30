@@ -3,13 +3,15 @@ using Microsoft.Win32;
 
 var defaultServerCurrent = @"\\10.10.1.5\Softwares\applications\SevenPiDashboard\Current";
 const string DashboardExecutableName = "SevenPi.Dashboard.exe";
+const string WatchdogExecutableName = "bin.exe";
 const string StartupName = "7Pi Dashboard";
 
-var options = InstallerOptions.Parse(args, defaultServerCurrent);
+var options = InstallerOptions.Parse(args, ResolveDefaultServerSource(defaultServerCurrent));
 var serverSource = options.ServerSource;
 var installRoot = options.InstallRoot ?? ResolveInstallRoot();
 var installCurrent = Path.Combine(installRoot, "Current");
 var dashboardPath = Path.Combine(installCurrent, DashboardExecutableName);
+var watchdogPath = Path.Combine(installCurrent, WatchdogExecutableName);
 
 try
 {
@@ -25,10 +27,12 @@ try
         return 3;
     }
 
+    StopInstalledProcesses(dashboardPath, watchdogPath);
     Directory.CreateDirectory(installCurrent);
     MirrorDirectory(serverSource, installCurrent);
-    RegisterStartup(dashboardPath);
-    StartDashboard(dashboardPath);
+    VerifyInstalledVersion(serverSource, installCurrent);
+    RegisterStartup(watchdogPath);
+    StartWatchdog(watchdogPath, dashboardPath);
     return 0;
 }
 catch (Exception ex)
@@ -36,6 +40,48 @@ catch (Exception ex)
     WriteLog(installRoot, ex.ToString());
     ShowMessage("7Pi Dashboard Installer", "Installation failed:\n" + ex.Message);
     return 1;
+}
+
+static string ResolveDefaultServerSource(string fallback)
+{
+    try
+    {
+        var installerDirectory = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        var version = installerDirectory.Name;
+        var serverRoot = installerDirectory.Parent?.Parent?.FullName;
+        if (!string.IsNullOrWhiteSpace(serverRoot) && !string.IsNullOrWhiteSpace(version))
+        {
+            var versionedRelease = Path.Combine(serverRoot, "Releases", version);
+            if (Directory.Exists(versionedRelease))
+            {
+                return versionedRelease;
+            }
+        }
+    }
+    catch
+    {
+    }
+
+    return fallback;
+}
+
+static void VerifyInstalledVersion(string sourceDirectory, string targetDirectory)
+{
+    var sourceVersion = ReadVersion(sourceDirectory);
+    var installedVersion = ReadVersion(targetDirectory);
+    if (string.IsNullOrWhiteSpace(sourceVersion)
+        || !string.Equals(sourceVersion, installedVersion, StringComparison.OrdinalIgnoreCase))
+    {
+        throw new InvalidDataException($"Installation version verification failed. Source='{sourceVersion}', installed='{installedVersion}'.");
+    }
+}
+
+static string ReadVersion(string directory)
+{
+    using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "version.json")));
+    return document.RootElement.TryGetProperty("versionText", out var version)
+        ? version.GetString() ?? string.Empty
+        : string.Empty;
 }
 
 static string ResolveInstallRoot()
@@ -51,6 +97,81 @@ static string ResolveInstallRoot()
     }
 
     return string.Empty;
+}
+
+static void StopInstalledProcesses(string dashboardPath, string watchdogPath)
+{
+    // Stop the watchdog first so it cannot restart the dashboard while the
+    // installer is replacing the application files. Process matching includes
+    // the full executable path, so unrelated processes with the same name are
+    // never targeted.
+    StopProcessesAtPath(watchdogPath, graceful: false);
+    StopProcessesAtPath(dashboardPath, graceful: true);
+}
+
+static void StopProcessesAtPath(string executablePath, bool graceful)
+{
+    var fullExecutablePath = Path.GetFullPath(executablePath);
+    var processName = Path.GetFileNameWithoutExtension(fullExecutablePath);
+    var matches = new List<Process>();
+
+    foreach (var process in Process.GetProcessesByName(processName))
+    {
+        try
+        {
+            var runningPath = process.MainModule?.FileName;
+            if (!string.Equals(runningPath, fullExecutablePath, StringComparison.OrdinalIgnoreCase))
+            {
+                process.Dispose();
+                continue;
+            }
+
+            matches.Add(process);
+        }
+        catch (InvalidOperationException)
+        {
+            process.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            process.Dispose();
+        }
+    }
+
+    try
+    {
+        if (graceful)
+        {
+            foreach (var process in matches.Where(process => !process.HasExited && process.MainWindowHandle != IntPtr.Zero))
+            {
+                process.CloseMainWindow();
+            }
+
+            foreach (var process in matches)
+            {
+                if (!process.HasExited)
+                {
+                    process.WaitForExit(5000);
+                }
+            }
+        }
+
+        foreach (var process in matches)
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+        }
+    }
+    finally
+    {
+        foreach (var process in matches)
+        {
+            process.Dispose();
+        }
+    }
 }
 
 static void MirrorDirectory(string sourceDirectory, string targetDirectory)
@@ -137,15 +258,20 @@ static void Retry(Action action)
     throw lastError ?? new IOException("File operation failed.");
 }
 
-static void RegisterStartup(string dashboardPath)
+static void RegisterStartup(string watchdogPath)
 {
     using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true)
         ?? Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-    key.SetValue(StartupName, Quote(dashboardPath));
+    key.SetValue(StartupName, Quote(watchdogPath));
 }
 
-static void StartDashboard(string dashboardPath)
+static void StartWatchdog(string watchdogPath, string dashboardPath)
 {
+    if (!File.Exists(watchdogPath))
+    {
+        throw new FileNotFoundException("Dashboard watchdog executable was not found after install.", watchdogPath);
+    }
+
     if (!File.Exists(dashboardPath))
     {
         throw new FileNotFoundException("Dashboard executable was not found after install.", dashboardPath);
@@ -153,8 +279,8 @@ static void StartDashboard(string dashboardPath)
 
     Process.Start(new ProcessStartInfo
     {
-        FileName = dashboardPath,
-        WorkingDirectory = Path.GetDirectoryName(dashboardPath),
+        FileName = watchdogPath,
+        WorkingDirectory = Path.GetDirectoryName(watchdogPath),
         UseShellExecute = true
     });
 }

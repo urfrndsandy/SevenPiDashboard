@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Diagnostics;
 using System.Text.Json;
 
@@ -9,6 +9,12 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
     private const string VersionFileName = "version.json";
     private const string UpdaterExecutableName = "SevenPi.Updater.exe";
     private const string DashboardExecutableName = "SevenPi.Dashboard.exe";
+    private const string WatchdogExecutableName = "bin.exe";
+    private static readonly TimeSpan FailedUpdateRetryDelay = TimeSpan.FromHours(1);
+    private static readonly string UpdateStatePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "7PiDashboard",
+        "update-attempt.json");
 
     public UpdateCheckResult CheckForUpdate()
     {
@@ -30,9 +36,15 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
             return UpdateCheckResult.NotAvailable;
         }
 
-        return IsServerNewer(localVersion.VersionText, serverVersion.VersionText)
-            ? new UpdateCheckResult(true, localVersion.VersionText, serverVersion.VersionText, settings.UpdateSourceRoot)
-            : UpdateCheckResult.NotAvailable;
+        if (!IsServerNewer(localVersion.VersionText, serverVersion.VersionText))
+        {
+            DeleteAttempt();
+            return UpdateCheckResult.NotAvailable;
+        }
+
+        return IsSuppressedAttempt(serverVersion.VersionText)
+            ? UpdateCheckResult.NotAvailable
+            : new UpdateCheckResult(true, localVersion.VersionText, serverVersion.VersionText, settings.UpdateSourceRoot);
     }
 
     public string PrepareUpdaterCopy()
@@ -46,14 +58,49 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
         var tempDirectory = Path.Combine(Path.GetTempPath(), "SevenPiDashboardUpdater", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDirectory);
 
-        foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory, "SevenPi.Updater.*"))
-        {
-            File.Copy(file, Path.Combine(tempDirectory, Path.GetFileName(file)), overwrite: true);
-        }
+        CopyUpdaterRuntime(AppContext.BaseDirectory, tempDirectory);
 
         return Path.Combine(tempDirectory, UpdaterExecutableName);
     }
 
+    private static void CopyUpdaterRuntime(string sourceDirectory, string tempDirectory)
+    {
+        foreach (var file in Directory.EnumerateFiles(sourceDirectory))
+        {
+            var fileName = Path.GetFileName(file);
+            if (fileName.Equals("version.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            File.Copy(file, Path.Combine(tempDirectory, fileName), overwrite: true);
+        }
+
+        foreach (var directory in Directory.EnumerateDirectories(sourceDirectory))
+        {
+            var name = Path.GetFileName(directory);
+            if (name.Equals("logs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            CopyDirectory(directory, Path.Combine(tempDirectory, name));
+        }
+    }
+
+    private static void CopyDirectory(string sourceDirectory, string targetDirectory)
+    {
+        Directory.CreateDirectory(targetDirectory);
+        foreach (var file in Directory.EnumerateFiles(sourceDirectory))
+        {
+            File.Copy(file, Path.Combine(targetDirectory, Path.GetFileName(file)), overwrite: true);
+        }
+
+        foreach (var directory in Directory.EnumerateDirectories(sourceDirectory))
+        {
+            CopyDirectory(directory, Path.Combine(targetDirectory, Path.GetFileName(directory)));
+        }
+    }
     public void LaunchUpdater(UpdateCheckResult update)
     {
         if (!update.IsAvailable || string.IsNullOrWhiteSpace(update.SourceDirectory))
@@ -62,14 +109,63 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
         }
 
         var updaterPath = PrepareUpdaterCopy();
-        var arguments = $"--source {Quote(update.SourceDirectory)} --target {Quote(AppContext.BaseDirectory)} --app {Quote(DashboardExecutableName)} --pid {Environment.ProcessId}";
-        Process.Start(new ProcessStartInfo
+        var arguments = $"--source {Quote(update.SourceDirectory)} --target {Quote(AppContext.BaseDirectory)} --app {Quote(DashboardExecutableName)} --watchdog {Quote(WatchdogExecutableName)} --pid {Environment.ProcessId}";
+        WriteAttempt(update.ServerVersion);
+        try
         {
-            FileName = updaterPath,
-            Arguments = arguments,
-            WorkingDirectory = Path.GetDirectoryName(updaterPath),
-            UseShellExecute = false
-        });
+            var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = updaterPath,
+                Arguments = arguments,
+                WorkingDirectory = Path.GetDirectoryName(updaterPath),
+                UseShellExecute = false
+            });
+            if (process == null)
+            {
+                throw new InvalidOperationException("The updater process did not start.");
+            }
+        }
+        catch
+        {
+            DeleteAttempt();
+            throw;
+        }
+    }
+
+    private static bool IsSuppressedAttempt(string serverVersion)
+    {
+        try
+        {
+            var state = JsonSerializer.Deserialize<UpdateAttemptState>(File.ReadAllText(UpdateStatePath));
+            return state != null
+                && string.Equals(state.ServerVersion, serverVersion, StringComparison.OrdinalIgnoreCase)
+                && DateTimeOffset.UtcNow - state.AttemptedAtUtc is { } age
+                && age >= TimeSpan.Zero
+                && age < FailedUpdateRetryDelay;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void WriteAttempt(string serverVersion)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(UpdateStatePath)!);
+        var temporaryPath = UpdateStatePath + ".tmp";
+        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(new UpdateAttemptState(serverVersion, DateTimeOffset.UtcNow)));
+        File.Move(temporaryPath, UpdateStatePath, overwrite: true);
+    }
+
+    private static void DeleteAttempt()
+    {
+        try
+        {
+            File.Delete(UpdateStatePath);
+        }
+        catch
+        {
+        }
     }
 
     private static AppVersionInfo ReadVersion(string path)
@@ -126,4 +222,6 @@ public sealed record AppVersionInfo(string VersionText, DateTime? PublishedAt)
 {
     public static AppVersionInfo Empty { get; } = new(string.Empty, null);
 }
+
+internal sealed record UpdateAttemptState(string ServerVersion, DateTimeOffset AttemptedAtUtc);
 

@@ -15,6 +15,7 @@ public partial class ShipmentCalendarWindow : Window
         ["V"] = new("Vijay", Color.FromRgb(15, 157, 88)),
         ["S"] = new("Selva", Color.FromRgb(251, 188, 5)),
         ["T"] = new("Taj", Color.FromRgb(234, 67, 53)),
+        ["N"] = new("Nithin", Color.FromRgb(168, 85, 247)),
         ["UNKNOWN"] = new("Unassigned", Color.FromRgb(154, 160, 166))
     };
 
@@ -57,7 +58,7 @@ public partial class ShipmentCalendarWindow : Window
     private void BuildTeamLegend()
     {
         TeamLegend.Children.Clear();
-        foreach (var key in new[] { "A", "V", "S", "T" })
+        foreach (var key in new[] { "A", "V", "S", "T", "N" })
         {
             var team = TeamConfig[key];
             var button = new Button
@@ -289,6 +290,38 @@ public partial class ShipmentCalendarWindow : Window
         }
     }
 
+    private void AssignSelectedShipment_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedDayList.SelectedItem is CalendarDetailItem item)
+        {
+            OpenAssignWork(item);
+            return;
+        }
+
+        MessageBox.Show("Select a shipment first.", "Assign Work", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void EditSelectedShipment_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedDayList.SelectedItem is CalendarDetailItem item)
+        {
+            OpenEditShipment(item.EventId);
+            return;
+        }
+
+        MessageBox.Show("Select a shipment first.", "Edit Shipment", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void OpenAssignWork(CalendarDetailItem item)
+    {
+        var window = new AssignWorkWindow(_workService, item.ToAssignmentTarget()) { Owner = this };
+        if (window.ShowDialog() == true)
+        {
+            LoadMonth();
+            SelectDay(_selectedDate);
+        }
+    }
+
     private void OpenEditShipment(int eventId)
     {
         var window = new EditShipmentWindow(_shipmentEventService, eventId) { Owner = this };
@@ -372,14 +405,23 @@ public partial class ShipmentCalendarWindow : Window
             EventId = shipment.EventId;
             Project = shipment.Project;
             Shipment = shipment.Shipment;
-            Metadata = string.Join("  |  ", new[] { shipment.Type, shipment.Element, shipment.Stage, shipment.TeamName, shipment.Hours }.Where(value => !string.IsNullOrWhiteSpace(value)));
+            Role = "Modeler";
+            DueDate = shipment.DueDate;
+            TeamKey = shipment.TeamKey;
+            Metadata = string.Join("  |  ", new[] { shipment.Type, shipment.Element, shipment.Stage, shipment.TeamName, shipment.TeamMembers, shipment.Hours }.Where(value => !string.IsNullOrWhiteSpace(value)));
         }
 
         public int EventId { get; }
         public string Project { get; }
         public string Shipment { get; }
+        public string Role { get; }
+        public DateTime DueDate { get; }
+        public string TeamKey { get; }
         public string Metadata { get; }
+
+        public ShipmentAssignmentTarget ToAssignmentTarget() => new(EventId, Project, Shipment, DueDate, Role, TeamKey);
     }
 }
+
 
 

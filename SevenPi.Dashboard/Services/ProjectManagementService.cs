@@ -1,3 +1,4 @@
+using System.IO;
 using SevenPi.Dashboard.Models;
 using MySql.Data.MySqlClient;
 
@@ -9,6 +10,8 @@ public interface IProjectManagementService
     IReadOnlyList<ClientProjectHistoryItem> LoadClientProjects(string clientId);
     IReadOnlyList<ProjectManagementItem> LoadProjects(bool includeClosed);
     string SuggestNextClientId();
+    string SuggestNextProjectId(string clientId);
+    string PreviewProjectFolder(string clientName, string projectName);
     void AddClient(AddClientRequest request);
     void AddProject(AddProjectRequest request);
     void CloseProject(string projectId);
@@ -17,6 +20,8 @@ public interface IProjectManagementService
 
 public sealed class MySqlProjectManagementService(DbConnectionFactory connections) : IProjectManagementService
 {
+    private const string ProjectFolderTemplatePath = @"\\10.10.1.5\OldProjects\EMPTY FOLDER PATTEN";
+
     public IReadOnlyList<ProjectClientOption> LoadClients(bool withoutRunningJobs = false)
     {
         var rows = new List<ProjectClientOption>();
@@ -118,6 +123,54 @@ WHERE client_id REGEXP '^AES_CL_[0-9]+$';", conn);
         return int.TryParse(value, out var number) ? "AES_CL_" + (number + 1).ToString("0000") : "AES_CL_0001";
     }
 
+    public string SuggestNextProjectId(string clientId)
+    {
+        var projects = LoadClientProjects(clientId);
+        var prefix = projects
+            .Select(item => ParseProjectId(item.ProjectId))
+            .Where(item => !string.IsNullOrWhiteSpace(item.Prefix))
+            .GroupBy(item => item.Prefix, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(group => group.Count())
+            .ThenBy(group => group.Key)
+            .FirstOrDefault()?.Key;
+
+        if (string.IsNullOrWhiteSpace(prefix))
+        {
+            return string.Empty;
+        }
+
+        var width = projects
+            .Select(item => ParseProjectId(item.ProjectId))
+            .Where(item => string.Equals(item.Prefix, prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(item => item.Width)
+            .DefaultIfEmpty(3)
+            .Max();
+        var maxNumber = projects
+            .Select(item => ParseProjectId(item.ProjectId))
+            .Where(item => string.Equals(item.Prefix, prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(item => item.Number)
+            .DefaultIfEmpty(0)
+            .Max();
+
+        return prefix + "-" + (maxNumber + 1).ToString(new string('0', Math.Max(width, 1)));
+    }
+
+    public string PreviewProjectFolder(string clientName, string projectName)
+    {
+        if (string.IsNullOrWhiteSpace(clientName) || string.IsNullOrWhiteSpace(projectName))
+        {
+            return string.Empty;
+        }
+
+        var clientPath = LoadClientFolderPath(clientName);
+        if (string.IsNullOrWhiteSpace(clientPath))
+        {
+            return string.Empty;
+        }
+
+        return Path.Combine(clientPath, SuggestNextFolderNumber(clientPath) + "_" + SanitizeFolderName(projectName.Trim()));
+    }
+
     public void AddClient(AddClientRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.ClientId) || string.IsNullOrWhiteSpace(request.ClientName))
@@ -169,6 +222,11 @@ VALUES
         cmd.Parameters.AddWithValue("@hours", request.EstimatedHours);
         cmd.Parameters.AddWithValue("@startDate", DateTime.Today.ToString("yyyy-MM-dd"));
         cmd.ExecuteNonQuery();
+
+        if (request.CreateProjectFolder)
+        {
+            CreateProjectFolder(request.ClientName, request.ProjectName);
+        }
     }
 
     public void CloseProject(string projectId)
@@ -226,6 +284,86 @@ VALUES
         }
     }
 
+    private void CreateProjectFolder(string clientName, string projectName)
+    {
+        var projectFolder = PreviewProjectFolder(clientName, projectName);
+        if (string.IsNullOrWhiteSpace(projectFolder))
+        {
+            throw new InvalidOperationException("Project folder path could not be resolved for this client.");
+        }
+
+        Directory.CreateDirectory(projectFolder);
+        if (!Directory.Exists(ProjectFolderTemplatePath))
+        {
+            return;
+        }
+
+        foreach (var dirPath in Directory.GetDirectories(ProjectFolderTemplatePath, "*", SearchOption.AllDirectories))
+        {
+            Directory.CreateDirectory(dirPath.Replace(ProjectFolderTemplatePath, projectFolder));
+        }
+
+        foreach (var sourcePath in Directory.GetFiles(ProjectFolderTemplatePath, "*.*", SearchOption.AllDirectories))
+        {
+            File.Copy(sourcePath, sourcePath.Replace(ProjectFolderTemplatePath, projectFolder), overwrite: true);
+        }
+    }
+
+    private string LoadClientFolderPath(string clientName)
+    {
+        using var conn = connections.CreateAesConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand("SELECT PROJECT_FOLDER FROM aes_datastore.clientpath WHERE CLIENT = @clientName LIMIT 1", conn);
+        cmd.Parameters.AddWithValue("@clientName", clientName.Trim());
+        return cmd.ExecuteScalar()?.ToString() ?? string.Empty;
+    }
+
+    private static string SuggestNextFolderNumber(string clientPath)
+    {
+        if (!Directory.Exists(clientPath))
+        {
+            return "000";
+        }
+
+        var maxNumber = Directory.GetDirectories(clientPath, "*", SearchOption.TopDirectoryOnly)
+            .Select(Path.GetFileName)
+            .Where(name => !string.IsNullOrWhiteSpace(name) && name!.StartsWith("0", StringComparison.Ordinal) && name.Contains('_'))
+            .Select(name => int.TryParse(name!.Split('_').FirstOrDefault(), out var number) ? number : -1)
+            .Where(number => number >= 0)
+            .DefaultIfEmpty(-1)
+            .Max();
+
+        return (maxNumber + 1).ToString("000");
+    }
+
+    private static string SanitizeFolderName(string value)
+    {
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+        {
+            value = value.Replace(invalid, '_');
+        }
+
+        return value.Trim();
+    }
+
+    private static ProjectIdParts ParseProjectId(string projectId)
+    {
+        var trimmed = projectId.Trim();
+        var dashIndex = trimmed.LastIndexOf('-');
+        if (dashIndex <= 0 || dashIndex == trimmed.Length - 1)
+        {
+            return new ProjectIdParts(string.Empty, 0, 3);
+        }
+
+        var prefix = trimmed[..dashIndex];
+        var suffix = trimmed[(dashIndex + 1)..];
+        return int.TryParse(suffix, out var number)
+            ? new ProjectIdParts(prefix, number, suffix.Length)
+            : new ProjectIdParts(string.Empty, 0, 3);
+    }
+
     private static string ReadString(MySqlDataReader reader, string name) => reader[name] == DBNull.Value ? string.Empty : reader[name].ToString() ?? string.Empty;
+
+    private sealed record ProjectIdParts(string Prefix, int Number, int Width);
 }
 

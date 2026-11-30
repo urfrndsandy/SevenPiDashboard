@@ -19,12 +19,25 @@ public sealed record WorkOption(
     public string Metadata => string.Join("  |  ", new[] { Type, Element, Stage, Role }.Where(value => !string.IsNullOrWhiteSpace(value)));
 }
 
+public sealed record ProjectManagementWorkOption(string ProjectId, string ProjectName, string ClientId, string ClientName)
+{
+    public string DisplayTitle => string.IsNullOrWhiteSpace(ProjectName) ? ProjectId : ProjectName;
+    public string Metadata => string.Join("  |  ", new[] { ClientName, ProjectId }.Where(value => !string.IsNullOrWhiteSpace(value)));
+    public string Status => "OPEN";
+    public string DueText => "Active";
+}
+
 public sealed record WorkTask(string Department, string Activity, string ActivityId)
 {
     public string Display => Activity;
 }
 
-public sealed record CurrentWorkSession(string PrimaryKey, string Project, string Activity, double ExistingHours, bool CreatedNewRow);
+public sealed record CurrentWorkProject(string PrimaryKey, double ExistingHours);
+
+public sealed record CurrentWorkSession(string PrimaryKey, string Project, string Activity, double ExistingHours, bool CreatedNewRow)
+{
+    public IReadOnlyList<CurrentWorkProject> Projects { get; init; } = Array.Empty<CurrentWorkProject>();
+}
 
 public sealed record ProjectEmailFolder(string ProjectId, string ProjectName, string FolderPath, int EmailCount)
 {
@@ -41,6 +54,22 @@ public sealed record ProjectEmailRule(string ConditionName, string MatchValue, s
 {
     public string DisplayTarget => string.IsNullOrWhiteSpace(ProjectName) ? ProjectId : ProjectName;
 }
+
+public sealed record AssignableUser(int EmployeeId, string EmployeeName)
+{
+    public string NormalizedName => NormalizeName(EmployeeName);
+    public static string NormalizeName(string value) => string.IsNullOrWhiteSpace(value) ? string.Empty : value.ToLowerInvariant().Replace(" ", string.Empty).Trim();
+}
+
+public sealed record ShipmentAssignmentSummary(string Role, IReadOnlyList<AssignableUser> Users);
+
+public sealed record ShipmentAssignmentRequest(
+    int EventId,
+    string Role,
+    string ProjectName,
+    DateTime Date,
+    string ShipmentDescription,
+    IReadOnlyList<AssignableUser> Users);
 public sealed record CalendarShipment(
     int EventId,
     string Project,
@@ -142,7 +171,7 @@ public sealed record ProjectManagementItem(string ProjectId, string ProjectName,
     public string StatusText => string.IsNullOrWhiteSpace(Status) ? "UNKNOWN" : Status;
 }
 
-public sealed record AddProjectRequest(string ProjectId, string ProjectName, string ClientId, string Manager, double EstimatedHours);
+public sealed record AddProjectRequest(string ProjectId, string ProjectName, string ClientId, string ClientName, string Manager, double EstimatedHours, bool CreateProjectFolder);
 public sealed record ClientProjectHistoryItem(string ProjectId, string ProjectName, string Status)
 {
     public string DisplayName => string.IsNullOrWhiteSpace(ProjectName) ? ProjectId : ProjectId + " - " + ProjectName;

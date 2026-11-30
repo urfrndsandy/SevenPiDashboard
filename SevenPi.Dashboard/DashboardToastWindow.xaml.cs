@@ -25,14 +25,21 @@ public partial class DashboardToastWindow : Window
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
-    public DashboardToastWindow(string title, string message, string actionText, Action? primaryAction, ToastTone tone)
+    public DashboardToastWindow(string title, string message, string actionText, Action? primaryAction, ToastTone tone, bool clickAnywhere = false)
     {
         InitializeComponent();
         _primaryAction = primaryAction;
         TitleText.Text = title;
         MessageText.Text = message;
         PrimaryButton.Content = actionText;
-        PrimaryButton.Visibility = primaryAction == null ? Visibility.Collapsed : Visibility.Visible;
+        // clickAnywhere: the whole notification is the action (chat messages), so no button.
+        PrimaryButton.Visibility = primaryAction == null || clickAnywhere ? Visibility.Collapsed : Visibility.Visible;
+        if (clickAnywhere && primaryAction != null)
+        {
+            RootBorder.Cursor = System.Windows.Input.Cursors.Hand;
+            RootBorder.MouseLeftButtonUp += (_, _) => RunPrimaryAction();
+            ToolTip = "Click to open";
+        }
         ApplyTone(tone);
         _closeTimer.Tick += (_, _) => CloseToast();
         Loaded += (_, _) => ShowWithoutFocus();
@@ -83,6 +90,11 @@ public partial class DashboardToastWindow : Window
     }
 
     private void PrimaryButton_Click(object sender, RoutedEventArgs e)
+    {
+        RunPrimaryAction();
+    }
+
+    private void RunPrimaryAction()
     {
         CloseToast();
         _primaryAction?.Invoke();

@@ -3,6 +3,7 @@ using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -17,6 +18,10 @@ namespace SevenPi.Dashboard;
 
 public partial class EmailViewerWindow : Window
 {
+    private static readonly Regex CidReference = new(
+        @"cid:(?<cid>[^\s\""'<>\)]+)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     private readonly string _filePath;
     private readonly string _attachmentTempFolder;
 
@@ -73,7 +78,7 @@ public partial class EmailViewerWindow : Window
 
         var textBody = message.TextBody?.GetBodyAsText() ?? string.Empty;
         var htmlBody = message.HtmlBody?.GetBodyAsText() ?? string.Empty;
-        SetBody(htmlBody, textBody);
+        SetBody(htmlBody, textBody, GetEmlInlineResources(message.MessagePart));
 
         AttachmentList.ItemsSource = (message.Attachments == null ? Enumerable.Empty<MessagePart>() : message.Attachments)
             .Select((part, index) => AttachmentItem.FromEml(part, index, SaveEmlAttachment))
@@ -107,7 +112,7 @@ public partial class EmailViewerWindow : Window
         ToText.Text = message.GetEmailRecipients(OutlookRecipientType.To, false, false) ?? string.Empty;
         CcText.Text = message.GetEmailRecipients(OutlookRecipientType.Cc, false, false) ?? string.Empty;
         SentText.Text = message.SentOn?.ToLocalTime().ToString("dd MMM yyyy HH:mm") ?? string.Empty;
-        SetBody(message.BodyHtml ?? string.Empty, message.BodyText ?? string.Empty);
+        SetBody(message.BodyHtml ?? string.Empty, message.BodyText ?? string.Empty, GetMsgInlineResources(message));
 
         AttachmentList.ItemsSource = message.Attachments
             .OfType<OutlookAttachment>()
@@ -174,19 +179,92 @@ public partial class EmailViewerWindow : Window
         }
     }
 
-    private void SetBody(string htmlBody, string textBody)
+    private void SetBody(string htmlBody, string textBody, IReadOnlyDictionary<string, InlineResource>? inlineResources = null)
     {
         if (!string.IsNullOrWhiteSpace(htmlBody))
         {
             BodyModeText.Text = "HTML";
             BodyTextBox.Text = string.IsNullOrWhiteSpace(textBody) ? HtmlToPlainText(htmlBody) : textBody;
-            HtmlBrowser.NavigateToString(WrapHtml(htmlBody));
+            HtmlBrowser.NavigateToString(WrapHtml(ResolveEmbeddedImages(htmlBody, inlineResources)));
             return;
         }
 
         BodyModeText.Text = "Text";
         BodyTextBox.Text = textBody;
         HtmlBrowser.NavigateToString(WrapHtml("<pre>" + WebUtility.HtmlEncode(textBody) + "</pre>"));
+    }
+
+    private static IReadOnlyDictionary<string, InlineResource> GetEmlInlineResources(MessagePart? root)
+    {
+        var resources = new Dictionary<string, InlineResource>(StringComparer.OrdinalIgnoreCase);
+        AddEmlInlineResources(root, resources);
+        return resources;
+    }
+
+    private static void AddEmlInlineResources(MessagePart? part, IDictionary<string, InlineResource> resources)
+    {
+        if (part == null)
+        {
+            return;
+        }
+
+        var contentId = NormalizeContentId(part.ContentId);
+        if (!string.IsNullOrWhiteSpace(contentId) && part.Body is { Length: > 0 } && !resources.ContainsKey(contentId))
+        {
+            resources[contentId] = new InlineResource(part.ContentType?.MediaType, part.Body);
+        }
+
+        foreach (var child in part.MessageParts ?? Enumerable.Empty<MessagePart>())
+        {
+            AddEmlInlineResources(child, resources);
+        }
+    }
+
+    private static IReadOnlyDictionary<string, InlineResource> GetMsgInlineResources(OutlookMessage message)
+    {
+        var resources = new Dictionary<string, InlineResource>(StringComparer.OrdinalIgnoreCase);
+        foreach (var attachment in message.Attachments.OfType<OutlookAttachment>())
+        {
+            var contentId = NormalizeContentId(attachment.ContentId);
+            if (!string.IsNullOrWhiteSpace(contentId) && attachment.Data is { Length: > 0 } && !resources.ContainsKey(contentId))
+            {
+                resources[contentId] = new InlineResource(attachment.MimeType, attachment.Data);
+            }
+        }
+
+        return resources;
+    }
+
+    private static string ResolveEmbeddedImages(string htmlBody, IReadOnlyDictionary<string, InlineResource>? resources)
+    {
+        if (resources == null || resources.Count == 0)
+        {
+            return htmlBody;
+        }
+
+        return CidReference.Replace(htmlBody, match =>
+        {
+            var contentId = NormalizeContentId(match.Groups["cid"].Value);
+            if (!resources.TryGetValue(contentId, out var resource))
+            {
+                return match.Value;
+            }
+
+            return $"data:{resource.MediaType};base64,{Convert.ToBase64String(resource.Data)}";
+        });
+    }
+
+    private static string NormalizeContentId(string? value)
+    {
+        var normalized = (value ?? string.Empty).Trim().Trim('<', '>');
+        try
+        {
+            return Uri.UnescapeDataString(normalized);
+        }
+        catch (UriFormatException)
+        {
+            return normalized;
+        }
     }
 
     private void ShowError(string message)
@@ -232,6 +310,11 @@ pre { white-space: pre-wrap; font-family: Consolas, monospace; }
     {
         var withoutTags = System.Text.RegularExpressions.Regex.Replace(html, "<[^>]+>", " ");
         return WebUtility.HtmlDecode(System.Text.RegularExpressions.Regex.Replace(withoutTags, "\\s+", " ")).Trim();
+    }
+
+    private sealed record InlineResource(string? ContentType, byte[] Data)
+    {
+        public string MediaType { get; } = string.IsNullOrWhiteSpace(ContentType) ? "application/octet-stream" : ContentType;
     }
 
     private void AttachmentList_MouseDoubleClick(object sender, MouseButtonEventArgs e)

@@ -9,6 +9,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SevenPi.Updater", "SevenPi.
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SevenPi.Installer", "SevenPi.Installer\SevenPi.Installer.csproj", "{DD70C857-2AC2-494A-AD68-CC6D65BDC447}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SevenPi.Bin", "SevenPi.Bin\SevenPi.Bin.csproj", "{0601A5EC-8D87-497E-B802-B3536DEFC6F0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SevenPi.ChatService", "SevenPi.ChatService\SevenPi.ChatService.csproj", "{8FC386D1-A99B-4A82-94A5-CC46060D5D06}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -55,6 +59,22 @@ Global
 		{DD70C857-2AC2-494A-AD68-CC6D65BDC447}.Release|x64.Build.0 = Release|Any CPU
 		{DD70C857-2AC2-494A-AD68-CC6D65BDC447}.Release|x86.ActiveCfg = Release|Any CPU
 		{DD70C857-2AC2-494A-AD68-CC6D65BDC447}.Release|x86.Build.0 = Release|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|x64.Build.0 = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Debug|x86.Build.0 = Debug|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8FC386D1-A99B-4A82-94A5-CC46060D5D06}.Debug|Any CPU.ActiveCfg = Any CPU
+		{8FC386D1-A99B-4A82-94A5-CC46060D5D06}.Debug|Any CPU.Build.0 = Any CPU
+		{8FC386D1-A99B-4A82-94A5-CC46060D5D06}.Release|Any CPU.ActiveCfg = Any CPU
+		{8FC386D1-A99B-4A82-94A5-CC46060D5D06}.Release|Any CPU.Build.0 = Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|x64.ActiveCfg = Release|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|x64.Build.0 = Release|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|x86.ActiveCfg = Release|Any CPU
+		{0601A5EC-8D87-497E-B802-B3536DEFC6F0}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

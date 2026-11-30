@@ -8,18 +8,100 @@ namespace SevenPi.Dashboard.Services;
 public interface IWorkService
 {
     IReadOnlyList<WorkOption> LoadAllottedWork(string employeeId);
+    bool ShouldShowStartWork(string employeeId);
+    bool CanLogProjectManagement(string employeeId);
+    IReadOnlyList<ProjectManagementWorkOption> LoadProjectManagementProjects(string employeeId);
     IReadOnlyList<WorkOption> LoadCalendarWork(string employeeId, DateTime startDate, DateTime endDate);
     IReadOnlyList<CalendarShipment> LoadCalendarShipments(DateTime startDate, DateTime endDate);
     IReadOnlyList<WorkTask> LoadTasks(string department);
     CurrentWorkSession StartWork(AuthenticatedUser user, WorkOption work, WorkTask task);
+    CurrentWorkSession StartProjectManagement(AuthenticatedUser user, IReadOnlyList<ProjectManagementWorkOption> projects);
     void SaveWorkSession(CurrentWorkSession session, double totalHours, bool keepLive = true);
+    IReadOnlyList<AssignableUser> LoadAssignableUsers(string role, string team);
+    IReadOnlyList<AssignableUser> LoadAssignedUsers(int eventId, string role);
+    IReadOnlyList<ShipmentAssignmentSummary> LoadAssignmentSummary(int eventId);
+    void SaveShipmentAssignments(ShipmentAssignmentRequest request);
 }
 
 public sealed class MySqlWorkService(DbConnectionFactory connections) : IWorkService
 {
+    private const string ProjectManagementDepartment = "Project Manager";
+    private const string ProjectManagementActivity = "Project Management";
+    private const string LegacyProjectManagementActivity = "Project coordination";
+
     public IReadOnlyList<WorkOption> LoadAllottedWork(string employeeId)
     {
         return LoadWork(employeeId, DateTime.Today, DateTime.Today.AddMonths(2), openOnly: true);
+    }
+
+    public bool ShouldShowStartWork(string employeeId)
+    {
+        var teamPosition = LoadTeamPosition(employeeId);
+        return !IsStartWorkExemptTeamPosition(teamPosition);
+    }
+
+    public bool CanLogProjectManagement(string employeeId)
+    {
+        return IsProjectManagerTeamPosition(LoadTeamPosition(employeeId));
+    }
+
+    public IReadOnlyList<ProjectManagementWorkOption> LoadProjectManagementProjects(string employeeId)
+    {
+        var projectIds = new List<string>();
+        using (var teamConnection = connections.CreateSevenProcessConnection())
+        {
+            teamConnection.Open();
+            using var teamCommand = new MySqlCommand(@"
+SELECT DISTINCT proj_id
+FROM ProjTeam
+WHERE emp_id = @empId
+  AND COALESCE(proj_id, '') <> ''
+ORDER BY proj_id ASC;", teamConnection);
+            teamCommand.Parameters.AddWithValue("@empId", employeeId);
+            using var teamReader = teamCommand.ExecuteReader();
+            while (teamReader.Read())
+            {
+                projectIds.Add(ReadString(teamReader, "proj_id"));
+            }
+        }
+
+        if (projectIds.Count == 0)
+        {
+            return Array.Empty<ProjectManagementWorkOption>();
+        }
+
+        var rows = new List<ProjectManagementWorkOption>();
+        using var conn = connections.CreateAesConnection();
+        conn.Open();
+        var projectParameters = projectIds.Select((_, index) => "@projectId" + index).ToArray();
+        using var cmd = new MySqlCommand(@"
+SELECT DISTINCT
+    p.proj_id,
+    COALESCE(NULLIF(p.proj_name, ''), p.proj_id) AS proj_name,
+    COALESCE(p.client_id, '') AS client_id,
+    COALESCE(c.client_name, p.client_id) AS client_name
+FROM projdb p
+LEFT JOIN clientele c ON c.client_id = p.client_id
+WHERE p.proj_id IN (" + string.Join(", ", projectParameters) + @")
+  AND UPPER(TRIM(COALESCE(p.proj_status, ''))) = 'OPEN'
+  AND COALESCE(p.proj_tonnage, '') <> '2'
+ORDER BY c.client_name ASC, p.proj_name ASC;", conn);
+        for (var index = 0; index < projectIds.Count; index++)
+        {
+            cmd.Parameters.AddWithValue(projectParameters[index], projectIds[index]);
+        }
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            rows.Add(new ProjectManagementWorkOption(
+                ReadString(reader, "proj_id"),
+                ReadString(reader, "proj_name"),
+                ReadString(reader, "client_id"),
+                ReadString(reader, "client_name")));
+        }
+
+        return rows;
     }
 
     private IReadOnlyList<WorkOption> LoadWork(string employeeId, DateTime startDate, DateTime endDate, bool openOnly = false)
@@ -87,6 +169,7 @@ ORDER BY work_date ASC, project_name ASC;", conn);
     {
         var empTeams = LoadEmployeeTeams();
         var projectTeams = LoadProjectTeams(empTeams);
+        var assignmentVisuals = LoadAssignmentVisuals(startDate, endDate);
         var rows = new List<CalendarShipment>();
 
         using var conn = connections.CreateCalendarConnection();
@@ -103,9 +186,12 @@ ORDER BY date ASC, Id ASC;", conn);
         while (reader.Read())
         {
             var projectId = ReadString(reader, "proj_id");
-            var teamKey = projectTeams.TryGetValue(projectId, out var resolvedTeam) ? resolvedTeam : "UNKNOWN";
+            var fallbackTeam = projectTeams.TryGetValue(projectId, out var resolvedTeam) ? resolvedTeam : "UNKNOWN";
+            var eventId = ReadInt(reader, "Id");
+            var visual = assignmentVisuals.TryGetValue(eventId, out var assignedVisual) ? assignedVisual : new AssignmentVisual(fallbackTeam, string.Empty);
+            var teamKey = string.IsNullOrWhiteSpace(visual.TeamKey) ? fallbackTeam : visual.TeamKey;
             rows.Add(new CalendarShipment(
-                ReadInt(reader, "Id"),
+                eventId,
                 ReadString(reader, "project_name"),
                 ReadString(reader, "shipment"),
                 ReadString(reader, "type"),
@@ -115,13 +201,37 @@ ORDER BY date ASC, Id ASC;", conn);
                 ReadString(reader, "status") == "1" ? "Complete" : "Open",
                 teamKey,
                 TeamName(teamKey),
-                string.Empty,
+                visual.Members,
                 ReadString(reader, "hours")));
         }
 
         return rows;
     }
 
+    private Dictionary<int, AssignmentVisual> LoadAssignmentVisuals(DateTime startDate, DateTime endDate)
+    {
+        var assignments = new Dictionary<int, AssignmentVisual>();
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand(@"
+SELECT
+    aw.ship_id,
+    GROUP_CONCAT(DISTINCT aw.emp_name ORDER BY aw.emp_name SEPARATOR ', ') AS members,
+    SUBSTRING_INDEX(GROUP_CONCAT(DISTINCT LEFT(er.teamposition, 1) ORDER BY er.teamposition SEPARATOR ','), ',', 1) AS team
+FROM calendar.allotedworks aw
+LEFT JOIN calendar.emp_roles er ON er.emp_id = aw.emp_id
+WHERE aw.date >= @startDate AND aw.date <= @endDate
+GROUP BY aw.ship_id;", conn);
+        cmd.Parameters.AddWithValue("@startDate", startDate.ToString("yyyy-MM-dd"));
+        cmd.Parameters.AddWithValue("@endDate", endDate.ToString("yyyy-MM-dd"));
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            assignments[ReadInt(reader, "ship_id")] = new AssignmentVisual(NormalizeTeam(ReadString(reader, "team")), ReadString(reader, "members"));
+        }
+
+        return assignments;
+    }
     private Dictionary<int, string> LoadEmployeeTeams()
     {
         var empTeams = new Dictionary<int, string>();
@@ -167,7 +277,7 @@ ORDER BY date ASC, Id ASC;", conn);
     private static string NormalizeTeam(string? team)
     {
         var key = string.IsNullOrWhiteSpace(team) ? "UNKNOWN" : team.Trim().Substring(0, 1).ToUpperInvariant();
-        return key is "A" or "V" or "S" or "T" ? key : "UNKNOWN";
+        return key is "A" or "V" or "S" or "T" or "N" ? key : "UNKNOWN";
     }
 
     private static string TeamName(string teamKey) => teamKey switch
@@ -176,6 +286,7 @@ ORDER BY date ASC, Id ASC;", conn);
         "V" => "Vijay",
         "S" => "Selva",
         "T" => "Taj",
+        "N" => "Nithin",
         _ => "Unassigned"
     };
     public IReadOnlyList<WorkTask> LoadTasks(string department)
@@ -226,7 +337,10 @@ ORDER BY Activity ASC;", conn);
                 update.Parameters.AddWithValue("@shipmentId", work.EventId);
                 update.Parameters.AddWithValue("@pk", pk);
                 update.ExecuteNonQuery();
-                return new CurrentWorkSession(pk, work.Project, task.Activity, existingHours, false);
+                return new CurrentWorkSession(pk, work.Project, task.Activity, existingHours, false)
+                {
+                    Projects = new[] { new CurrentWorkProject(pk, existingHours) }
+                };
             }
         }
 
@@ -244,19 +358,230 @@ VALUES (@empId, @clientId, @projId, @weekId, @dateId, @taskId, 0.0, @pk, 'yes', 
         insert.Parameters.AddWithValue("@dept", task.Department);
         insert.ExecuteNonQuery();
 
-        return new CurrentWorkSession(pk, work.Project, task.Activity, 0, true);
+        return new CurrentWorkSession(pk, work.Project, task.Activity, 0, true)
+        {
+            Projects = new[] { new CurrentWorkProject(pk, 0) }
+        };
+    }
+
+    public CurrentWorkSession StartProjectManagement(AuthenticatedUser user, IReadOnlyList<ProjectManagementWorkOption> projects)
+    {
+        if (projects.Count == 0)
+        {
+            throw new InvalidOperationException("Select at least one active project.");
+        }
+
+        var task = LoadProjectManagementTask();
+        var today = DateTime.Now.ToString("MM-dd-yyyy");
+        var week = GetIsoWeekNumber(DateTime.Today).ToString();
+        var sessionProjects = new List<CurrentWorkProject>();
+        var createdNewRow = false;
+
+        using var conn = connections.CreateAesConnection();
+        conn.Open();
+
+        using (var stopOther = new MySqlCommand("UPDATE timesheet SET live = 'no' WHERE emp_id = @empId AND live = 'yes'", conn))
+        {
+            stopOther.Parameters.AddWithValue("@empId", user.EmployeeId);
+            stopOther.ExecuteNonQuery();
+        }
+
+        foreach (var project in projects)
+        {
+            var pk = string.Join("~", user.EmployeeId, project.ClientId, project.ProjectId, week, today, task.ActivityId);
+            double existingHours = 0;
+            using (var check = new MySqlCommand("SELECT hours_c1 FROM timesheet WHERE pk = @pk LIMIT 1", conn))
+            {
+                check.Parameters.AddWithValue("@pk", pk);
+                var value = check.ExecuteScalar();
+                if (value != null && value != DBNull.Value)
+                {
+                    double.TryParse(value.ToString(), out existingHours);
+                    using var update = new MySqlCommand("UPDATE timesheet SET live = 'yes', dept = @dept, shipment_id = @shipmentId WHERE pk = @pk", conn);
+                    update.Parameters.AddWithValue("@dept", task.Department);
+                    update.Parameters.AddWithValue("@shipmentId", 0);
+                    update.Parameters.AddWithValue("@pk", pk);
+                    update.ExecuteNonQuery();
+                    sessionProjects.Add(new CurrentWorkProject(pk, existingHours));
+                    continue;
+                }
+            }
+
+            using var insert = new MySqlCommand(@"
+INSERT INTO timesheet (emp_id, client_id, proj_id, week_id, date_id, task_id, hours_c1, pk, live, shipment_id, dept)
+VALUES (@empId, @clientId, @projId, @weekId, @dateId, @taskId, 0.0, @pk, 'yes', @shipmentId, @dept);", conn);
+            insert.Parameters.AddWithValue("@empId", user.EmployeeId);
+            insert.Parameters.AddWithValue("@clientId", project.ClientId);
+            insert.Parameters.AddWithValue("@projId", project.ProjectId);
+            insert.Parameters.AddWithValue("@weekId", week);
+            insert.Parameters.AddWithValue("@dateId", today);
+            insert.Parameters.AddWithValue("@taskId", task.ActivityId);
+            insert.Parameters.AddWithValue("@pk", pk);
+            insert.Parameters.AddWithValue("@shipmentId", 0);
+            insert.Parameters.AddWithValue("@dept", task.Department);
+            insert.ExecuteNonQuery();
+
+            createdNewRow = true;
+            sessionProjects.Add(new CurrentWorkProject(pk, 0));
+        }
+
+        var existingTotal = sessionProjects.Sum(project => project.ExistingHours);
+        var projectLabel = projects.Count == 1 ? projects[0].DisplayTitle : projects.Count + " active projects";
+        return new CurrentWorkSession(sessionProjects[0].PrimaryKey, projectLabel, task.Activity, existingTotal, createdNewRow)
+        {
+            Projects = sessionProjects
+        };
     }
 
     public void SaveWorkSession(CurrentWorkSession session, double totalHours, bool keepLive = true)
     {
+        var projects = session.Projects.Count == 0
+            ? new[] { new CurrentWorkProject(session.PrimaryKey, session.ExistingHours) }
+            : session.Projects;
+        var existingTotal = projects.Sum(project => project.ExistingHours);
+        var additionalHours = Math.Max(0, totalHours - existingTotal);
+        var additionalPerProject = projects.Count == 0 ? 0 : additionalHours / projects.Count;
+
         using var conn = connections.CreateAesConnection();
         conn.Open();
         using var cmd = new MySqlCommand("UPDATE timesheet SET hours_c1 = @hours, live = @live WHERE pk = @pk", conn);
-        cmd.Parameters.AddWithValue("@hours", Math.Round(totalHours, 2));
-        cmd.Parameters.AddWithValue("@live", keepLive ? "yes" : "no");
-        cmd.Parameters.AddWithValue("@pk", session.PrimaryKey);
-        cmd.ExecuteNonQuery();
+        var hoursParameter = cmd.Parameters.Add("@hours", MySqlDbType.Double);
+        var liveParameter = cmd.Parameters.Add("@live", MySqlDbType.VarChar);
+        var pkParameter = cmd.Parameters.Add("@pk", MySqlDbType.VarChar);
+        liveParameter.Value = keepLive ? "yes" : "no";
+
+        foreach (var project in projects)
+        {
+            hoursParameter.Value = Math.Round(project.ExistingHours + additionalPerProject, 2);
+            pkParameter.Value = project.PrimaryKey;
+            cmd.ExecuteNonQuery();
+        }
     }
+
+    public IReadOnlyList<AssignableUser> LoadAssignableUsers(string role, string team)
+    {
+        var users = new List<AssignableUser>();
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand(@"
+SELECT emp_id, emp_name
+FROM calendar.emp_roles
+WHERE emp_role = @role
+AND (@team = '' OR LEFT(teamposition, 1) = @team)
+ORDER BY emp_name;", conn);
+        cmd.Parameters.AddWithValue("@role", role);
+        cmd.Parameters.AddWithValue("@team", NormalizeTeamFilter(team));
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            users.Add(new AssignableUser(ReadInt(reader, "emp_id"), ReadString(reader, "emp_name")));
+        }
+
+        return users;
+    }
+
+    public IReadOnlyList<AssignableUser> LoadAssignedUsers(int eventId, string role)
+    {
+        var users = new List<AssignableUser>();
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand(@"
+SELECT DISTINCT COALESCE(aw.emp_id, er.emp_id, 0) AS emp_id, aw.emp_name
+FROM calendar.allotedworks aw
+LEFT JOIN calendar.emp_roles er ON er.emp_name = aw.emp_name
+WHERE aw.ship_id = @eventId AND aw.role = @role
+ORDER BY aw.emp_name;", conn);
+        cmd.Parameters.AddWithValue("@eventId", eventId);
+        cmd.Parameters.AddWithValue("@role", role);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            users.Add(new AssignableUser(ReadInt(reader, "emp_id"), ReadString(reader, "emp_name")));
+        }
+
+        return users;
+    }
+
+    public IReadOnlyList<ShipmentAssignmentSummary> LoadAssignmentSummary(int eventId)
+    {
+        var roles = new[] { "Modeler", "Editor", "Checker" };
+        var grouped = roles.ToDictionary(role => role, _ => new List<AssignableUser>(), StringComparer.OrdinalIgnoreCase);
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand(@"
+SELECT aw.role, COALESCE(aw.emp_id, er.emp_id, 0) AS emp_id, aw.emp_name
+FROM calendar.allotedworks aw
+LEFT JOIN calendar.emp_roles er ON er.emp_name = aw.emp_name
+WHERE aw.ship_id = @eventId
+ORDER BY aw.role, aw.emp_name;", conn);
+        cmd.Parameters.AddWithValue("@eventId", eventId);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var role = ReadString(reader, "role");
+            if (!grouped.TryGetValue(role, out var users))
+            {
+                users = new List<AssignableUser>();
+                grouped[role] = users;
+            }
+
+            users.Add(new AssignableUser(ReadInt(reader, "emp_id"), ReadString(reader, "emp_name")));
+        }
+
+        return roles.Select(role => new ShipmentAssignmentSummary(role, grouped[role])).ToList();
+    }
+
+    public void SaveShipmentAssignments(ShipmentAssignmentRequest request)
+    {
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var tx = conn.BeginTransaction();
+        try
+        {
+            using (var delete = new MySqlCommand("DELETE FROM calendar.allotedworks WHERE ship_id = @eventId AND role = @role", conn, tx))
+            {
+                delete.Parameters.AddWithValue("@eventId", request.EventId);
+                delete.Parameters.AddWithValue("@role", request.Role);
+                delete.ExecuteNonQuery();
+            }
+
+            foreach (var user in request.Users)
+            {
+                using var insert = new MySqlCommand(@"
+INSERT INTO calendar.allotedworks (ship_id, emp_name, role, project_name, date, emp_id, shipment_desc)
+VALUES (@eventId, @empName, @role, @projectName, @date,
+        COALESCE(NULLIF(@empId, 0), (SELECT emp_id FROM calendar.emp_roles WHERE emp_name = @empName LIMIT 1)),
+        @shipmentDesc);", conn, tx);
+                insert.Parameters.AddWithValue("@eventId", request.EventId);
+                insert.Parameters.AddWithValue("@empName", user.EmployeeName);
+                insert.Parameters.AddWithValue("@role", request.Role);
+                insert.Parameters.AddWithValue("@projectName", request.ProjectName);
+                insert.Parameters.AddWithValue("@date", request.Date.ToString("yyyy-MM-dd"));
+                insert.Parameters.AddWithValue("@empId", user.EmployeeId);
+                insert.Parameters.AddWithValue("@shipmentDesc", request.ShipmentDescription);
+                insert.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+        catch
+        {
+            tx.Rollback();
+            throw;
+        }
+    }
+
+    private static string NormalizeTeamFilter(string? team)
+    {
+        if (string.IsNullOrWhiteSpace(team) || team.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        var normalized = NormalizeTeam(team);
+        return normalized == "UNKNOWN" ? string.Empty : normalized;
+    }
+
     private static string RoleToDepartment(string role) => role switch
     {
         "Checker" => "Checking",
@@ -264,6 +589,46 @@ VALUES (@empId, @clientId, @projId, @weekId, @dateId, @taskId, 0.0, @pk, 'yes', 
         "Modeler" => "Modeling",
         _ => string.IsNullOrWhiteSpace(role) ? "Other" : role
     };
+
+    private static bool IsProjectManagerTeamPosition(string teamPosition)
+    {
+        var normalized = (teamPosition ?? string.Empty).Trim().ToUpperInvariant();
+        return normalized is "T1" or "A1" or "V1" or "S1" or "N1";
+    }
+
+    private static bool IsStartWorkExemptTeamPosition(string teamPosition)
+    {
+        var normalized = (teamPosition ?? string.Empty).Trim().ToUpperInvariant();
+        return normalized is "B1" or "B2";
+    }
+
+    private string LoadTeamPosition(string employeeId)
+    {
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand(@"
+SELECT COALESCE(teamposition, '') AS teamposition
+FROM calendar.emp_roles
+WHERE emp_id = @empId
+LIMIT 1;", conn);
+        cmd.Parameters.AddWithValue("@empId", employeeId);
+        return cmd.ExecuteScalar()?.ToString() ?? string.Empty;
+    }
+
+    private WorkTask LoadProjectManagementTask()
+    {
+        var tasks = LoadTasks(ProjectManagementDepartment);
+        var task = tasks.FirstOrDefault(item => item.Activity.Equals(ProjectManagementActivity, StringComparison.OrdinalIgnoreCase))
+            ?? tasks.FirstOrDefault(item => item.Activity.Equals(LegacyProjectManagementActivity, StringComparison.OrdinalIgnoreCase))
+            ?? tasks.FirstOrDefault();
+
+        if (task != null)
+        {
+            return new WorkTask(ProjectManagementDepartment, ProjectManagementActivity, task.ActivityId);
+        }
+
+        throw new InvalidOperationException("No tasklist activity found for Project Manager.");
+    }
 
     private static int GetIsoWeekNumber(DateTime date)
     {
@@ -274,6 +639,8 @@ VALUES (@empId, @clientId, @projId, @weekId, @dateId, @taskId, 0.0, @pk, 'yes', 
     private static string ReadString(MySqlDataReader reader, string name) => reader[name] == DBNull.Value ? string.Empty : reader[name].ToString() ?? string.Empty;
     private static int ReadInt(MySqlDataReader reader, string name) => int.TryParse(ReadString(reader, name), out var value) ? value : 0;
     private static DateTime ReadDateValue(MySqlDataReader reader, string name) => DateTime.TryParse(ReadString(reader, name), out var value) ? value : DateTime.Today;
+
+    private sealed record AssignmentVisual(string TeamKey, string Members);
 }
 
 public interface IProjectEmailService

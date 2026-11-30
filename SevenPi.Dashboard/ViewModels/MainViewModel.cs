@@ -14,7 +14,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly IMessageTransport _messageTransport;
     private DashboardSummary? _summary;
     private AuthenticatedUser? _currentUser;
-    private string _statusMessage = "Use your email address. Password is not enforced yet because the legacy app did not have password validation.";
+    private string _statusMessage = "Use your 7Pi email address and password.";
     private Visibility _loginVisibility = Visibility.Visible;
     private Visibility _dashboardVisibility = Visibility.Collapsed;
 
@@ -129,7 +129,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         WorkItems.Clear();
         Emails.Clear();
         Messages.Clear();
-        StatusMessage = "Use your email address. Password is not enforced yet because the legacy app did not have password validation.";
+        StatusMessage = "Use your 7Pi email address and password.";
         LoginVisibility = Visibility.Visible;
         DashboardVisibility = Visibility.Collapsed;
     }

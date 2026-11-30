@@ -32,3 +32,10 @@ packages/
 *.log
 *.tmp
 *.bak
+
+# Release staging and build verification output (contain compiled builds; never commit)
+.codex-build/
+.codex-release-stage-*/
+artifacts/
+verify-*/
+SevenPi.TimerDiagnostics/artifacts/

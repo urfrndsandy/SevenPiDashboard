@@ -47,6 +47,7 @@ public sealed class MySqlDashboardSummaryService(DbConnectionFactory connections
     private List<ShipmentEvent> LoadShipments(string employeeId)
     {
         var rows = new List<ShipmentEvent>();
+        var managedTeam = LoadManagedTeam(employeeId);
         using var conn = connections.CreateCalendarConnection();
         conn.Open();
         using var cmd = new MySqlCommand(@"
@@ -57,19 +58,30 @@ SELECT
     COALESCE(e.type, '') AS type_name,
     COALESCE(e.element, '') AS element_name,
     COALESCE(e.stage, '') AS stage_name,
-    aw.role,
-    aw.date,
+    MIN(aw.role) AS role,
+    MIN(aw.date) AS date,
     CASE
-        WHEN aw.date < CURDATE() THEN 'Overdue'
-        WHEN aw.date = CURDATE() THEN 'Due today'
+        WHEN MIN(aw.date) < CURDATE() THEN 'Overdue'
+        WHEN MIN(aw.date) = CURDATE() THEN 'Due today'
         ELSE 'Scheduled'
     END AS status_text
 FROM allotedworks aw
 LEFT JOIN events e ON e.Id = aw.ship_id
-WHERE aw.emp_id = @empId AND aw.date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
-ORDER BY aw.date ASC
+LEFT JOIN emp_roles er ON er.emp_id = aw.emp_id
+WHERE aw.date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
+  AND (
+      (@managedTeam = '' AND aw.emp_id = @empId)
+      OR
+      (@managedTeam <> ''
+       AND LEFT(TRIM(COALESCE(er.teamposition, '')), 1) = @managedTeam
+       AND COALESCE(e.status, 0) = 0)
+  )
+GROUP BY aw.ship_id, e.project_name, aw.project_name, e.shipment, aw.shipment_desc,
+         e.type, e.element, e.stage
+ORDER BY date ASC
 LIMIT 40;", conn);
         cmd.Parameters.AddWithValue("@empId", employeeId);
+        cmd.Parameters.AddWithValue("@managedTeam", managedTeam);
 
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -85,6 +97,23 @@ LIMIT 40;", conn);
         }
 
         return rows;
+    }
+
+    private string LoadManagedTeam(string employeeId)
+    {
+        using var conn = connections.CreateCalendarConnection();
+        conn.Open();
+        using var cmd = new MySqlCommand("SELECT COALESCE(teamposition, '') FROM emp_roles WHERE emp_id = @empId LIMIT 1", conn);
+        cmd.Parameters.AddWithValue("@empId", employeeId);
+        var teamPosition = (cmd.ExecuteScalar()?.ToString() ?? string.Empty).Trim().ToUpperInvariant();
+        if (teamPosition.Length < 2 || teamPosition[1] != '1')
+        {
+            return string.Empty;
+        }
+
+        return teamPosition[0] is 'A' or 'V' or 'S' or 'T' or 'N'
+            ? teamPosition[0].ToString()
+            : string.Empty;
     }
 
     private List<ProjectEmailItem> LoadProjectEmails(string employeeId)

@@ -4,7 +4,7 @@
         Title="7Pi Dashboard Notification" Height="156" Width="430"
         WindowStyle="None" ResizeMode="NoResize" ShowActivated="False" ShowInTaskbar="False"
         Topmost="True" Background="Transparent" AllowsTransparency="True">
-    <Border Background="#FFFFFF" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="0">
+    <Border x:Name="RootBorder" Background="#FFFFFF" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="0">
         <Border.Effect>
             <DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity="0.22" Color="#12263F" />
         </Border.Effect>

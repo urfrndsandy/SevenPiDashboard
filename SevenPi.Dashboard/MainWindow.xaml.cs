@@ -25,11 +25,18 @@ public partial class MainWindow : Window
     private readonly UsbDriveMonitorService _usbDriveMonitor;
     private readonly UsbDriveAlertService _usbDriveAlertService;
     private readonly DashboardUpdateService _updateService;
+    private readonly ChatClientService _chatClient;
     private readonly DispatcherTimer _activityReminderTimer;
     private readonly DispatcherTimer _updateCheckTimer;
     private readonly Forms.NotifyIcon _notifyIcon;
     private ActiveWorkWindow? _activeWorkWindow;
     private DashboardToastWindow? _toastWindow;
+    private ChatWindow? _chatWindow;
+    private ChatWindow? _messengerWindow;
+    private string? _chatLoginUserName;
+    private string? _chatLoginPassword;
+    private string? _chatSignInError;
+    private bool _chatSignInInProgress;
     private bool _allowExit;
     private bool _updateInProgress;
     private bool _endOfDayReminderShown;
@@ -51,6 +58,8 @@ public partial class MainWindow : Window
         _usbDriveMonitor = new UsbDriveMonitorService();
         _usbDriveAlertService = new UsbDriveAlertService(settings);
         _updateService = new DashboardUpdateService(settings);
+        _chatClient = new ChatClientService();
+        _chatClient.MessageReceived += ChatClient_MessageReceived;
         _usbDriveMonitor.DriveArrived += UsbDriveMonitor_DriveArrived;
         _usbDriveMonitor.DriveRemoved += UsbDriveMonitor_DriveRemoved;
         _viewModel = new MainViewModel(
@@ -84,18 +93,50 @@ public partial class MainWindow : Window
         PasswordBox.Password = preference.Password;
     }
 
-    private void Login_Click(object sender, RoutedEventArgs e)
+    private async void Login_Click(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.Login(UserNameBox.Text, PasswordBox.Password))
+        var userName = UserNameBox.Text.Trim();
+        var password = PasswordBox.Password;
+        if (_viewModel.Login(userName, password))
         {
-            _loginPreferenceService.Save(RememberLoginCheckBox.IsChecked == true, UserNameBox.Text.Trim(), PasswordBox.Password);
+            _chatLoginUserName = userName;
+            _chatLoginPassword = password;
+            _chatSignInError = null;
+            _loginPreferenceService.Save(RememberLoginCheckBox.IsChecked == true, userName, password);
+            try
+            {
+                _chatSignInInProgress = true;
+                await _chatClient.AuthenticateAsync(userName, password);
+                _chatLoginPassword = null;
+            }
+            catch (ChatSignInRejectedException ex)
+            {
+                _chatSignInError = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                // The chat client keeps retrying in the background for this kind of failure.
+                _chatSignInError = ex.Message + " Chat will keep reconnecting in the background.";
+            }
+            finally
+            {
+                _chatSignInInProgress = false;
+            }
+
             if (RememberLoginCheckBox.IsChecked != true)
             {
                 PasswordBox.Clear();
             }
 
             BeginActivityReminder();
-            ShowToast("You are logged in", "Choose Start Work now, or I will remind you in 10 minutes.", ToastTone.Success, "Start Work", StartWork);
+            if (string.IsNullOrWhiteSpace(_chatSignInError))
+            {
+                ShowToast("You are logged in", "Choose Start Work now, or I will remind you in 10 minutes.", ToastTone.Success, "Start Work", StartWork);
+            }
+            else
+            {
+                ShowToast("Chat is unavailable", "Dashboard sign-in succeeded, but chat sign-in failed: " + _chatSignInError, ToastTone.Warning);
+            }
             return;
         }
 
@@ -114,9 +155,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        var body = $"Drive {e.DriveLetter}: inserted by {_viewModel.CurrentUser.DisplayName}.";
-        _viewModel.SendMessage("USB drive inserted", body);
-        ShowToast("USB drive detected", body, ToastTone.Warning);
         SendUsbAlertAsync(e, inserted: true);
     }
 
@@ -127,10 +165,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        var durationText = e.Duration == null ? string.Empty : " Used for " + FormatDuration(e.Duration.Value) + ".";
-        var body = $"Drive {e.DriveLetter}: removed by {_viewModel.CurrentUser.DisplayName}.{durationText}";
-        _viewModel.SendMessage("USB drive removed", body);
-        ShowToast("USB drive removed", body, ToastTone.Warning);
         SendUsbAlertAsync(e, inserted: false);
     }
 
@@ -151,7 +185,7 @@ public partial class MainWindow : Window
             ? duration.ToString(@"h\:mm\:ss")
             : duration.ToString(@"m\:ss");
     }
-    private void Logout_Click(object sender, RoutedEventArgs e)
+    private async void Logout_Click(object sender, RoutedEventArgs e)
     {
         if (RememberLoginCheckBox.IsChecked != true)
         {
@@ -162,8 +196,145 @@ public partial class MainWindow : Window
         CloseActiveWorkWindow(false);
         _hasActiveWorkSession = false;
         _activityReminderTimer.Stop();
+        if (_chatWindow != null)
+        {
+            _chatWindow.Close();
+            _chatWindow = null;
+        }
+        if (_messengerWindow != null)
+        {
+            _messengerWindow.Close();
+            _messengerWindow = null;
+        }
+
+        await _chatClient.LogoutAsync();
+        _chatLoginUserName = null;
+        _chatLoginPassword = null;
+        _chatSignInError = null;
         _viewModel.Logout();
         ShowMainWindow();
+    }
+
+    private async void OpenChat_Click(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.CurrentUser == null)
+        {
+            ShowMainWindow();
+            ShowToast("Sign in required", "Sign in to 7Pi Dashboard to open Messenger.", ToastTone.Warning);
+            return;
+        }
+
+        if (_chatClient.CurrentUser == null)
+        {
+            if (_chatSignInInProgress)
+            {
+                ShowToast("Connecting to chat", "Chat sign-in is still in progress. Try Messages again in a moment.", ToastTone.Default);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_chatLoginUserName) || string.IsNullOrEmpty(_chatLoginPassword))
+            {
+                ShowToast("Chat is unavailable", _chatSignInError ?? "Sign out and back in to retry chat sign-in.", ToastTone.Warning);
+                return;
+            }
+
+            try
+            {
+                _chatSignInInProgress = true;
+                await _chatClient.AuthenticateAsync(_chatLoginUserName, _chatLoginPassword);
+                _chatLoginPassword = null;
+                _chatSignInError = null;
+            }
+            catch (Exception ex)
+            {
+                _chatSignInError = ex.Message;
+                ShowToast("Chat is unavailable", "Chat sign-in failed: " + ex.Message, ToastTone.Warning);
+                return;
+            }
+            finally
+            {
+                _chatSignInInProgress = false;
+            }
+        }
+
+        try
+        {
+            await _chatClient.EnsureConnectedAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowToast("Chat is reconnecting", ex.Message, ToastTone.Warning);
+            return;
+        }
+
+        if (_messengerWindow == null)
+        {
+            _messengerWindow = new ChatWindow(_chatClient, showRoster: true, OpenChatConversationAsync);
+            _messengerWindow.Closed += (_, _) => _messengerWindow = null;
+            _messengerWindow.Show();
+        }
+        else
+        {
+            if (!_messengerWindow.IsVisible)
+            {
+                _messengerWindow.Show();
+            }
+
+            _messengerWindow.Activate();
+        }
+    }
+
+    private async Task OpenChatConversationAsync(ChatConversation conversation)
+    {
+        if (_chatWindow == null)
+        {
+            _chatWindow = new ChatWindow(_chatClient, showRoster: false);
+            _chatWindow.Closed += (_, _) => _chatWindow = null;
+        }
+
+        if (!_chatWindow.IsVisible)
+        {
+            _chatWindow.Show();
+        }
+
+        await _chatWindow.OpenConversationAsync(conversation);
+        _chatWindow.Activate();
+    }
+
+    private void ChatClient_MessageReceived(ChatMessage message)
+    {
+        if (_viewModel.CurrentUser == null || message.SenderEmployeeId == _viewModel.CurrentUser.EmployeeId || _chatWindow?.IsConversationOpen(message.ConversationId) == true)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            var preview = message.Body.Length > 100 ? message.Body[..97] + "…" : message.Body;
+            ShowToast("New chat message", message.SenderDisplayName + ": " + preview, ToastTone.Default, "Open Chat",
+                () => _ = OpenChatMessageAsync(message.ConversationId), clickAnywhere: true);
+        }));
+    }
+
+    private async Task OpenChatMessageAsync(string conversationId)
+    {
+        try
+        {
+            var conversations = await _chatClient.GetConversationsAsync();
+            var conversation = conversations.FirstOrDefault(item => item.Id.Equals(conversationId, StringComparison.OrdinalIgnoreCase));
+            if (conversation != null)
+            {
+                await OpenChatConversationAsync(conversation);
+            }
+            else
+            {
+                OpenChat_Click(this, new RoutedEventArgs());
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowToast("Chat is unavailable", ex.Message, ToastTone.Warning);
+        }
     }
 
     private void StartWork_Click(object sender, RoutedEventArgs e)
@@ -284,6 +455,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!_workService.ShouldShowStartWork(_viewModel.CurrentUser.EmployeeId))
+        {
+            _activityReminderTimer.Stop();
+            ShowMainWindow();
+            ShowToast("No work selection required", "Your role does not require start-work logging.", ToastTone.Success);
+            return;
+        }
+
         ShowMainWindow();
         var window = new WorkSelectionWindow(_workService, _viewModel.CurrentUser) { Owner = this };
         if (window.ShowDialog() == true && window.StartedSession != null)
@@ -304,7 +483,7 @@ public partial class MainWindow : Window
     private void BeginActivityReminder()
     {
         _activityReminderTimer.Stop();
-        if (_viewModel.CurrentUser != null && !_hasActiveWorkSession)
+        if (_viewModel.CurrentUser != null && !_hasActiveWorkSession && _workService.ShouldShowStartWork(_viewModel.CurrentUser.EmployeeId))
         {
             _activityReminderTimer.Start();
         }
@@ -313,7 +492,7 @@ public partial class MainWindow : Window
     private void ActivityReminderTimer_Tick(object? sender, EventArgs e)
     {
         _activityReminderTimer.Stop();
-        if (_viewModel.CurrentUser == null || _hasActiveWorkSession)
+        if (_viewModel.CurrentUser == null || _hasActiveWorkSession || !_workService.ShouldShowStartWork(_viewModel.CurrentUser.EmployeeId))
         {
             return;
         }
@@ -387,6 +566,7 @@ public partial class MainWindow : Window
             ContextMenuStrip = new Forms.ContextMenuStrip()
         };
 
+        notifyIcon.ContextMenuStrip.Items.Add("Open Messenger", null, (_, _) => Dispatcher.Invoke(() => OpenChat_Click(this, new RoutedEventArgs())));
         notifyIcon.ContextMenuStrip.Items.Add("Open Dashboard", null, (_, _) => Dispatcher.Invoke(ShowMainWindow));
         notifyIcon.ContextMenuStrip.Items.Add("Start Work", null, (_, _) => Dispatcher.Invoke(StartWork));
         notifyIcon.ContextMenuStrip.Items.Add("Show Active Work", null, (_, _) => Dispatcher.Invoke(ShowActiveWorkWindow));
@@ -522,6 +702,8 @@ public partial class MainWindow : Window
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _usbDriveMonitor.Dispose();
+        _chatClient.MessageReceived -= ChatClient_MessageReceived;
+        _ = _chatClient.DisposeAsync();
         SystemEvents.SessionEnding -= SystemEvents_SessionEnding;
     }
 
@@ -557,10 +739,10 @@ public partial class MainWindow : Window
         Focus();
     }
 
-    private void ShowToast(string title, string message, ToastTone tone = ToastTone.Default, string actionText = "Open", Action? action = null)
+    private void ShowToast(string title, string message, ToastTone tone = ToastTone.Default, string actionText = "Open", Action? action = null, bool clickAnywhere = false)
     {
         CloseToast();
-        _toastWindow = new DashboardToastWindow(title, message, actionText, action, tone);
+        _toastWindow = new DashboardToastWindow(title, message, actionText, action, tone, clickAnywhere);
         _toastWindow.Closed += (_, _) => _toastWindow = null;
         _toastWindow.Show();
         _toastWindow.StartAutoClose();
