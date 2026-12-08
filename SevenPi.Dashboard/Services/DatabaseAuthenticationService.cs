@@ -133,8 +133,7 @@ LIMIT 1;", calendar);
 
     private static bool PasswordsMatch(string suppliedPassword, string storedPassword)
     {
-        return !string.IsNullOrEmpty(storedPassword)
-            && string.Equals(suppliedPassword.Trim(), storedPassword.Trim(), StringComparison.Ordinal);
+        return EmployeePasswords.Verify(suppliedPassword, storedPassword);
     }
 
     private static void UpdateMachineIp(MySqlConnection calendar, string employeeId)

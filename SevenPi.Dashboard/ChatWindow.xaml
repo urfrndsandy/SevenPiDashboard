@@ -131,18 +131,8 @@
                                                                         <ColumnDefinition Width="20" />
                                                                         <ColumnDefinition Width="*" />
                                                                     </Grid.ColumnDefinitions>
-                                                                    <Ellipse Grid.Column="0" Width="11" Height="11" VerticalAlignment="Center">
-                                                                        <Ellipse.Style>
-                                                                            <Style TargetType="Ellipse">
-                                                                                <Setter Property="Fill" Value="#98A2B3" />
-                                                                                <Style.Triggers>
-                                                                                    <DataTrigger Binding="{Binding IsOnline}" Value="True">
-                                                                                        <Setter Property="Fill" Value="#22C55E" />
-                                                                                    </DataTrigger>
-                                                                                </Style.Triggers>
-                                                                            </Style>
-                                                                        </Ellipse.Style>
-                                                                    </Ellipse>
+                                                                    <local:PresenceSquircle Grid.Column="0" Width="11" Height="11" VerticalAlignment="Center"
+                                                                                            HorizontalAlignment="Left" Presence="{Binding Presence}" />
                                                                     <StackPanel Grid.Column="1">
                                                                         <TextBlock Text="{Binding DisplayName}" Foreground="{StaticResource ChatInk}"
                                                                                    FontWeight="Medium" TextTrimming="CharacterEllipsis" />
@@ -187,6 +177,8 @@
                                                 </Border>
                                                 <StackPanel>
                                                     <DockPanel>
+                                                        <local:PresenceSquircle Width="10" Height="10" Margin="0,1,6,0" VerticalAlignment="Center"
+                                                                                Presence="{Binding Presence}" />
                                                         <TextBlock Text="{Binding Title}" FontWeight="SemiBold" Foreground="{StaticResource ChatInk}"
                                                                    TextTrimming="CharacterEllipsis" />
                                                         <TextBlock Text="GROUP" Margin="8,1,0,0" FontSize="9" Foreground="{StaticResource ChatBrand}">
@@ -227,7 +219,8 @@
                 <TabControl.ItemTemplate>
                     <DataTemplate>
                         <DockPanel LastChildFill="False" Margin="3,0">
-                            <TextBlock Text="{Binding Title}" VerticalAlignment="Center" Margin="8,0,6,0"
+                            <local:PresenceSquircle Width="9" Height="9" Margin="8,1,0,0" VerticalAlignment="Center" Presence="{Binding Presence}" />
+                            <TextBlock Text="{Binding Title}" VerticalAlignment="Center" Margin="6,0,6,0"
                                        MaxWidth="150" TextTrimming="CharacterEllipsis" />
                             <Border CornerRadius="9" MinWidth="18" Height="18" Padding="5,0" Background="#00A884" VerticalAlignment="Center" Margin="0,0,2,0">
                                 <Border.Style>
@@ -273,6 +266,8 @@
                         <DockPanel>
                             <Button DockPanel.Dock="Right" Content="Refresh" Style="{StaticResource ChatActionButton}" MinHeight="26" Padding="8,0" Margin="0"
                                     VerticalAlignment="Center" Click="Refresh_Click" />
+                            <local:PresenceSquircle x:Name="ConversationPresence" DockPanel.Dock="Left" Width="12" Height="12" Margin="0,0,9,0"
+                                                    VerticalAlignment="Center" />
                             <StackPanel VerticalAlignment="Center">
                                 <TextBlock x:Name="ConversationTitleText" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource ChatInk}" TextTrimming="CharacterEllipsis" />
                                 <TextBlock x:Name="ConversationStatusText" FontSize="11" Foreground="{StaticResource ChatMuted}" TextTrimming="CharacterEllipsis" />
@@ -363,6 +358,8 @@
                                         <!-- Text with time and ticks tucked into the bottom-right corner -->
                                         <DockPanel LastChildFill="True">
                                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,-1">
+                                                <TextBlock Text="edited" FontSize="10" FontStyle="Italic" Foreground="#667781" VerticalAlignment="Bottom" Margin="0,0,4,0"
+                                                           ToolTip="{Binding EditedText}" Visibility="{Binding IsEdited, Converter={StaticResource BoolToVis}}" />
                                                 <TextBlock Text="{Binding SentAtText}" FontSize="10" Foreground="#667781" VerticalAlignment="Bottom" />
                                                 <TextBlock Text="{Binding TickText}" ToolTip="{Binding ReadStatusText}" Margin="3,0,0,0"
                                                            FontFamily="Segoe UI Symbol" FontSize="11" FontWeight="Bold" VerticalAlignment="Bottom">
@@ -381,14 +378,17 @@
                                                     </TextBlock.Style>
                                                 </TextBlock>
                                             </StackPanel>
-                                            <emoji:TextBlock Text="{Binding Body}" Foreground="#111B21" FontSize="13" TextWrapping="Wrap"
-                                                       Visibility="{Binding HasBody, Converter={StaticResource BoolToVis}}">
-                                                <emoji:TextBlock.ContextMenu>
+                                            <!-- Selectable text; paths and web addresses become links. -->
+                                            <local:ChatMessageText Text="{Binding Body}" Foreground="#111B21" FontSize="13" Margin="-5,0,-5,0"
+                                                                   Visibility="{Binding HasBody, Converter={StaticResource BoolToVis}}">
+                                                <local:ChatMessageText.ContextMenu>
                                                     <ContextMenu>
-                                                        <MenuItem Header="Copy" Click="CopyMessageMenu_Click" />
+                                                        <MenuItem Header="Copy" Click="CopyMessageMenu_Click" InputGestureText="Ctrl+C" />
+                                                        <MenuItem Header="Edit" Click="EditMessageMenu_Click" InputGestureText="↑"
+                                                                  Visibility="{Binding CanEdit, Converter={StaticResource BoolToVis}}" />
                                                     </ContextMenu>
-                                                </emoji:TextBlock.ContextMenu>
-                                            </emoji:TextBlock>
+                                                </local:ChatMessageText.ContextMenu>
+                                            </local:ChatMessageText>
                                         </DockPanel>
                                     </StackPanel>
                                 </Border>
@@ -402,7 +402,23 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
-                        <TextBlock x:Name="TypingText" Grid.Row="0" Margin="4,0,0,2" FontSize="11" Foreground="{StaticResource ChatMuted}" />
+                        <StackPanel Grid.Row="0">
+                            <TextBlock x:Name="TypingText" Margin="4,0,0,2" FontSize="11" Foreground="{StaticResource ChatMuted}" />
+
+                            <!-- Shown while correcting a sent message: Enter saves, Esc cancels. -->
+                            <Border x:Name="EditBanner" Visibility="Collapsed" Margin="0,0,0,4" Padding="0,4,4,4" CornerRadius="6" Background="#EEF7F5">
+                                <DockPanel>
+                                    <Border DockPanel.Dock="Left" Width="3" Margin="0,0,8,0" CornerRadius="2" Background="{StaticResource ChatBrand}" />
+                                    <Button DockPanel.Dock="Right" Content="✕" Width="22" Height="22" Padding="0" VerticalAlignment="Center"
+                                            Background="Transparent" BorderThickness="0" Foreground="{StaticResource ChatMuted}" Cursor="Hand"
+                                            ToolTip="Cancel editing (Esc)" Click="CancelEdit_Click" />
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Editing message" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource ChatBrand}" />
+                                        <TextBlock x:Name="EditOriginalText" FontSize="11" Foreground="{StaticResource ChatMuted}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
 
                         <!-- Files / screenshots waiting to be sent -->
                         <ItemsControl x:Name="PendingList" Grid.Row="1" ItemsSource="{Binding PendingAttachments}" Margin="0,0,0,4" Visibility="Collapsed">
@@ -458,17 +474,11 @@
                                     Click="Send_Click" />
                         </Grid>
 
+                        <!-- Opaque popup on purpose: a transparent (layered) popup is redrawn in software
+                             on every hover, which made the picker feel stuck. -->
                         <Popup x:Name="EmojiPopup" PlacementTarget="{Binding ElementName=EmojiButton}" Placement="Top" StaysOpen="False"
-                               AllowsTransparency="True" PopupAnimation="Fade">
-                            <Grid Margin="6">
-                                <!-- Shadow on its own layer: an Effect on the picker itself would blur its text. -->
-                                <Border Background="White" CornerRadius="10">
-                                    <Border.Effect>
-                                        <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.2" />
-                                    </Border.Effect>
-                                </Border>
-                                <local:EmojiPicker x:Name="EmojiPickerPanel" EmojiPicked="EmojiPickerPanel_EmojiPicked" />
-                            </Grid>
+                               AllowsTransparency="False">
+                            <local:EmojiPicker x:Name="EmojiPickerPanel" EmojiPicked="EmojiPickerPanel_EmojiPicked" />
                         </Popup>
                     </Grid>
                 </Grid>

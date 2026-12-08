@@ -6,7 +6,7 @@ public sealed record ChatLoginRequest(string UserName, string Password);
 
 public sealed record ChatLoginResponse(string AccessToken, DateTime ExpiresAtUtc, EmployeeRecord User);
 
-public sealed record ChatUserDto(string EmployeeId, string DisplayName, string EmailAddress, bool IsOnline);
+public sealed record ChatUserDto(string EmployeeId, string DisplayName, string EmailAddress, bool IsOnline, string Presence = "offline");
 
 public sealed record CreateConversationRequest(bool IsGroup, string? Title, IReadOnlyList<string> MemberEmployeeIds);
 
@@ -19,7 +19,8 @@ public sealed record ChatConversationDto(
     DateTime? LastMessageAtUtc,
     int UnreadCount,
     bool HasOnlineParticipant,
-    long LastReadMessageId);
+    long LastReadMessageId,
+    IReadOnlyList<string>? ParticipantIds = null);
 
 public sealed record ChatMessageDto(
     long Id,
@@ -34,7 +35,11 @@ public sealed record ChatMessageDto(
     string? AttachmentId = null,
     string? AttachmentName = null,
     long AttachmentSize = 0,
-    string? AttachmentContentType = null);
+    string? AttachmentContentType = null,
+    DateTime? EditedAtUtc = null);
+
+/// <summary>A message's text was changed by its sender.</summary>
+public sealed record ChatMessageEditDto(string ConversationId, long MessageId, string Body, DateTime EditedAtUtc);
 
 /// <summary>A file stored on disk under the attachment root and linked to one chat message.</summary>
 public sealed record ChatAttachmentInfo(
@@ -46,6 +51,9 @@ public sealed record ChatAttachmentInfo(
     string StoragePath);
 
 public sealed record MarkReadRequest(long LastMessageId);
+
+/// <summary>An FCM registration token from the mobile app.</summary>
+public sealed record PushDeviceRequest(string Token, string? Platform);
 
 public sealed record ChatTypingDto(string ConversationId, string EmployeeId, string DisplayName);
 

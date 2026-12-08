@@ -2,14 +2,40 @@ namespace SevenPi.Dashboard.Models;
 
 public sealed record ChatLoginResponse(string AccessToken, DateTime ExpiresAtUtc, ChatUser User);
 
+/// <summary>Spark-style presence: at the desk, idle / locked, or not signed in.</summary>
+public enum ChatPresence
+{
+    Offline,
+    Away,
+    Online
+}
+
+public static class ChatPresenceText
+{
+    public static ChatPresence Parse(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "online" => ChatPresence.Online,
+        "away" => ChatPresence.Away,
+        _ => ChatPresence.Offline
+    };
+
+    public static string Describe(ChatPresence presence) => presence switch
+    {
+        ChatPresence.Online => "Online",
+        ChatPresence.Away => "Away",
+        _ => "Offline"
+    };
+}
+
 public sealed record ChatUser(
     string EmployeeId,
     string DisplayName,
     string EmailAddress,
     bool IsOnline,
-    IReadOnlyList<string>? ContactGroups = null)
+    IReadOnlyList<string>? ContactGroups = null,
+    ChatPresence Presence = ChatPresence.Offline)
 {
-    public string PresenceText => IsOnline ? "Online" : "Offline";
+    public string PresenceText => ChatPresenceText.Describe(Presence);
     public IReadOnlyList<string> GroupNames => ContactGroups ?? Array.Empty<string>();
 }
 
@@ -32,9 +58,12 @@ public sealed record ChatConversation(
     DateTime? LastMessageAtUtc,
     int UnreadCount,
     bool HasOnlineParticipant,
-    long LastReadMessageId)
+    long LastReadMessageId,
+    IReadOnlyList<string>? ParticipantIds = null,
+    ChatPresence Presence = ChatPresence.Offline)
 {
     public bool HasUnread => UnreadCount > 0;
+    public string PresenceText => ChatPresenceText.Describe(Presence);
 }
 
 public sealed record ChatMessage(
@@ -50,12 +79,15 @@ public sealed record ChatMessage(
     string? AttachmentId = null,
     string? AttachmentName = null,
     long AttachmentSize = 0,
-    string? AttachmentContentType = null)
+    string? AttachmentContentType = null,
+    DateTime? EditedAtUtc = null)
 {
     public string PreviewText => Body.Length > 0 ? Body : "\U0001F4CE " + (AttachmentName ?? "Attachment");
 
     public string SentAtText => SentAtUtc.ToLocalTime().ToString("HH:mm");
 }
+
+public sealed record ChatMessageEdit(string ConversationId, long MessageId, string Body, DateTime EditedAtUtc);
 
 public sealed record ChatTyping(string ConversationId, string EmployeeId, string DisplayName);
 

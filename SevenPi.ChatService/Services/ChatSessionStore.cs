@@ -31,10 +31,18 @@ public sealed class ChatSessionStore(ChatConfiguration configuration)
             return null;
         }
 
-        if (entry.ExpiresAtUtc <= DateTime.UtcNow)
+        var now = DateTime.UtcNow;
+        if (entry.ExpiresAtUtc <= now)
         {
             _sessions.TryRemove(key, out _);
             return null;
+        }
+
+        // Sliding expiry: a sign-in that is being used keeps going; only an unused one runs out.
+        var lifetime = TimeSpan.FromHours(configuration.SessionHours);
+        if (entry.ExpiresAtUtc - now < lifetime / 2)
+        {
+            _sessions.TryUpdate(key, entry with { ExpiresAtUtc = now + lifetime }, entry);
         }
 
         return entry.Identity;

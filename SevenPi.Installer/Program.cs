@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Security.Cryptography;
 using Microsoft.Win32;
 
 var defaultServerCurrent = @"\\10.10.1.5\Softwares\applications\SevenPiDashboard\Current";
@@ -12,6 +13,10 @@ var installRoot = options.InstallRoot ?? ResolveInstallRoot();
 var installCurrent = Path.Combine(installRoot, "Current");
 var dashboardPath = Path.Combine(installCurrent, DashboardExecutableName);
 var watchdogPath = Path.Combine(installCurrent, WatchdogExecutableName);
+var currentVersion = TryReadVersion(installCurrent);
+var updatedVersion = TryReadVersion(serverSource);
+
+WriteLog(installRoot, $"event=install_started currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{serverSource}\" targetPath=\"{installCurrent}\"");
 
 try
 {
@@ -33,11 +38,12 @@ try
     VerifyInstalledVersion(serverSource, installCurrent);
     RegisterStartup(watchdogPath);
     StartWatchdog(watchdogPath, dashboardPath);
+    WriteLog(installRoot, $"event=install_succeeded currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{serverSource}\" targetPath=\"{installCurrent}\"");
     return 0;
 }
 catch (Exception ex)
 {
-    WriteLog(installRoot, ex.ToString());
+    WriteLog(installRoot, $"event=install_failed currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{serverSource}\" targetPath=\"{installCurrent}\" error={ex}");
     ShowMessage("7Pi Dashboard Installer", "Installation failed:\n" + ex.Message);
     return 1;
 }
@@ -82,6 +88,18 @@ static string ReadVersion(string directory)
     return document.RootElement.TryGetProperty("versionText", out var version)
         ? version.GetString() ?? string.Empty
         : string.Empty;
+}
+
+static string TryReadVersion(string directory)
+{
+    try
+    {
+        return ReadVersion(directory);
+    }
+    catch
+    {
+        return "unknown";
+    }
 }
 
 static string ResolveInstallRoot()
@@ -187,7 +205,7 @@ static void CopyDirectory(string sourceDirectory, string targetDirectory)
     foreach (var sourceFile in Directory.EnumerateFiles(sourceDirectory))
     {
         var targetFile = Path.Combine(targetDirectory, Path.GetFileName(sourceFile));
-        CopyFileWithRetry(sourceFile, targetFile);
+        CopyFileIfChanged(sourceFile, targetFile);
     }
 
     foreach (var sourceSubdirectory in Directory.EnumerateDirectories(sourceDirectory))
@@ -210,6 +228,11 @@ static void DeleteStaleFiles(string sourceDirectory, string targetDirectory)
 
     foreach (var targetSubdirectory in Directory.EnumerateDirectories(targetDirectory))
     {
+        if (Path.GetFileName(targetSubdirectory).Equals("logs", StringComparison.OrdinalIgnoreCase))
+        {
+            continue;
+        }
+
         var sourceSubdirectory = Path.Combine(sourceDirectory, Path.GetFileName(targetSubdirectory));
         if (Directory.Exists(sourceSubdirectory))
         {
@@ -222,10 +245,33 @@ static void DeleteStaleFiles(string sourceDirectory, string targetDirectory)
     }
 }
 
-static void CopyFileWithRetry(string sourceFile, string targetFile)
+static void CopyFileIfChanged(string sourceFile, string targetFile)
 {
     Directory.CreateDirectory(Path.GetDirectoryName(targetFile)!);
+    if (File.Exists(targetFile) && FilesAreEqual(sourceFile, targetFile))
+    {
+        return;
+    }
+
     Retry(() => File.Copy(sourceFile, targetFile, overwrite: true));
+}
+
+static bool FilesAreEqual(string sourceFile, string targetFile)
+{
+    try
+    {
+        using var source = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var target = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return SHA256.HashData(source).AsSpan().SequenceEqual(SHA256.HashData(target));
+    }
+    catch (IOException)
+    {
+        return false;
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return false;
+    }
 }
 
 static void DeleteWithRetry(string targetFile)
@@ -292,7 +338,7 @@ static void WriteLog(string installRoot, string message)
         var logRoot = string.IsNullOrWhiteSpace(installRoot) ? Path.Combine(Path.GetTempPath(), "SevenPiDashboard") : installRoot;
         var logDirectory = Path.Combine(logRoot, "logs");
         Directory.CreateDirectory(logDirectory);
-        File.AppendAllText(Path.Combine(logDirectory, "installer.log"), DateTime.Now.ToString("s") + Environment.NewLine + message + Environment.NewLine + Environment.NewLine);
+        File.AppendAllText(Path.Combine(logDirectory, "installer.log"), DateTimeOffset.Now.ToString("O") + Environment.NewLine + message + Environment.NewLine + Environment.NewLine);
     }
     catch
     {

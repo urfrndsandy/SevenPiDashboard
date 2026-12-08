@@ -1,7 +1,6 @@
 <UserControl x:Class="SevenPi.Dashboard.EmojiPicker"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:emoji="clr-namespace:Emoji.Wpf;assembly=Emoji.Wpf"
              xmlns:local="clr-namespace:SevenPi.Dashboard"
              Width="352" Height="360" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
     <UserControl.Resources>
@@ -54,31 +53,14 @@
         </DataTemplate>
 
         <DataTemplate DataType="{x:Type local:EmojiCellRow}">
-            <ItemsControl ItemsSource="{Binding Cells}" Margin="2,0,0,0">
-                <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                        <StackPanel Orientation="Horizontal" />
-                    </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                        <Button Style="{StaticResource EmojiCellButton}" Tag="{Binding}" ToolTip="{Binding ToolTip}"
-                                Click="Cell_Click" MouseRightButtonUp="Cell_RightClick">
-                            <Grid>
-                                <Image emoji:Image.Source="{Binding Text}" Width="26" Height="26" />
-                                <Polygon Points="0,5 5,5 5,0" Fill="#8696A0" Width="5" Height="5" Margin="0,0,-4,-4"
-                                         HorizontalAlignment="Right" VerticalAlignment="Bottom"
-                                         Visibility="{Binding HasTones, Converter={StaticResource PickerBoolToVis}}" />
-                            </Grid>
-                        </Button>
-                    </DataTemplate>
-                </ItemsControl.ItemTemplate>
-            </ItemsControl>
+            <!-- One self-drawing element per row (not nine buttons): keeps the picker light. -->
+            <local:EmojiRowView Cells="{Binding Cells}" Margin="2,0,0,0" HorizontalAlignment="Left"
+                                MouseLeftButtonUp="Row_MouseLeftButtonUp" MouseRightButtonUp="Row_MouseRightButtonUp" />
         </DataTemplate>
 
     </UserControl.Resources>
 
-    <Border Background="White" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="10">
+    <Border Background="White" BorderBrush="#D8DEE8" BorderThickness="1">
         <Grid Margin="4">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
@@ -96,7 +78,7 @@
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
                         <Button Style="{StaticResource CategoryButton}" Tag="{Binding}" Click="Category_Click" ToolTip="{Binding Title}">
-                            <Image emoji:Image.Source="{Binding Icon}" Width="20" Height="20" />
+                            <Image Source="{Binding IconImage}" Width="20" Height="20" />
                         </Button>
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
@@ -151,7 +133,7 @@
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <Button Style="{StaticResource EmojiCellButton}" Tag="{Binding}" ToolTip="{Binding ToolTip}" Click="Tone_Click">
-                                    <Image emoji:Image.Source="{Binding Text}" Width="26" Height="26" />
+                                    <Image Source="{Binding Image}" Width="26" Height="26" />
                                 </Button>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>

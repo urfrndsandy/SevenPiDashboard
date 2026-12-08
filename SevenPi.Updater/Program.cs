@@ -1,33 +1,53 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 UpdateOptions? options = null;
+var currentVersion = "unknown";
+var updatedVersion = "unknown";
 try
 {
     options = UpdateOptions.Parse(args);
+    currentVersion = ReadVersionOrUnknown(Path.Combine(options.TargetDirectory, "version.json"));
+    updatedVersion = ReadVersionOrUnknown(Path.Combine(options.SourceDirectory, "version.json"));
     if (!options.IsValid)
     {
-        WriteLog(options.TargetDirectory, "Updater arguments were invalid: " + string.Join(' ', args));
+        WriteLog(options.TargetDirectory, $"event=update_rejected currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{options.SourceDirectory}\" targetPath=\"{options.TargetDirectory}\" reason=invalid_arguments arguments={string.Join(' ', args)}");
         return 2;
     }
 
-    WriteLog(options.TargetDirectory, $"Starting update from '{options.SourceDirectory}' to '{options.TargetDirectory}'.");
-    WaitForDashboardToExit(options.DashboardProcessId, TimeSpan.FromSeconds(120));
-    WriteLog(options.TargetDirectory, "Dashboard process exited.");
+    WriteLog(options.TargetDirectory, $"event=update_started currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{options.SourceDirectory}\" targetPath=\"{options.TargetDirectory}\"");
+    WaitForDashboardToExit(options.DashboardProcessId, options.TargetDirectory, options.DashboardExecutableName, TimeSpan.FromSeconds(120));
+    WriteLog(options.TargetDirectory, $"event=dashboard_stopped currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{options.SourceDirectory}\" targetPath=\"{options.TargetDirectory}\"");
     WaitForDashboardExecutablesToExit(options.TargetDirectory, options.DashboardExecutableName, TimeSpan.FromSeconds(30));
     WaitForWatchdogExecutablesToExit(options.TargetDirectory, options.WatchdogExecutableName, TimeSpan.FromSeconds(30));
-    WriteLog(options.TargetDirectory, "Dashboard and watchdog are stopped; copying release files.");
+    WriteLog(options.TargetDirectory, $"event=copy_started currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{options.SourceDirectory}\" targetPath=\"{options.TargetDirectory}\"");
     MirrorDirectory(options.SourceDirectory, options.TargetDirectory);
     VerifyInstalledVersion(options.SourceDirectory, options.TargetDirectory);
+    var installedVersion = ReadVersion(Path.Combine(options.TargetDirectory, "version.json"));
     StartWatchdogOrDashboard(options.TargetDirectory, options.WatchdogExecutableName, options.DashboardExecutableName);
     ClearUpdateAttempt();
-    WriteLog(options.TargetDirectory, "Update copy, version verification, and application restart succeeded.");
+    WriteLog(options.TargetDirectory, $"event=update_succeeded currentVersion={currentVersion} updatedVersion={installedVersion} updatePath=\"{options.SourceDirectory}\" targetPath=\"{options.TargetDirectory}\"");
     return 0;
 }
 catch (Exception ex)
 {
-    WriteLog(options?.TargetDirectory ?? string.Empty, ex.ToString());
+    var updatePath = options?.SourceDirectory ?? "unknown";
+    var targetPath = options?.TargetDirectory ?? string.Empty;
+    WriteLog(targetPath, $"event=update_failed currentVersion={currentVersion} updatedVersion={updatedVersion} updatePath=\"{updatePath}\" targetPath=\"{targetPath}\" error={ex}");
     return 1;
+}
+
+static string ReadVersionOrUnknown(string path)
+{
+    try
+    {
+        return ReadVersion(path);
+    }
+    catch
+    {
+        return "unknown";
+    }
 }
 
 static void VerifyInstalledVersion(string sourceDirectory, string targetDirectory)
@@ -58,7 +78,7 @@ static void ClearUpdateAttempt()
     File.Delete(statePath);
 }
 
-static void WaitForDashboardToExit(int? processId, TimeSpan timeout)
+static void WaitForDashboardToExit(int? processId, string targetDirectory, string dashboardExecutableName, TimeSpan timeout)
 {
     if (processId is not > 0)
     {
@@ -68,6 +88,22 @@ static void WaitForDashboardToExit(int? processId, TimeSpan timeout)
     try
     {
         using var process = Process.GetProcessById(processId.Value);
+        var expectedPath = Path.GetFullPath(Path.Combine(targetDirectory, dashboardExecutableName));
+        string? processPath;
+        try
+        {
+            processPath = process.MainModule?.FileName;
+        }
+        catch
+        {
+            processPath = null;
+        }
+
+        if (!string.Equals(processPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
         if (process.WaitForExit((int)timeout.TotalMilliseconds))
         {
             return;
@@ -216,7 +252,7 @@ static void CopyDirectory(string sourceDirectory, string targetDirectory)
     foreach (var sourceFile in Directory.EnumerateFiles(sourceDirectory))
     {
         var targetFile = Path.Combine(targetDirectory, Path.GetFileName(sourceFile));
-        CopyFileWithRetry(sourceFile, targetFile);
+        CopyFileIfChanged(sourceFile, targetFile);
     }
 
     foreach (var sourceSubdirectory in Directory.EnumerateDirectories(sourceDirectory))
@@ -261,10 +297,33 @@ static void DeleteStaleFiles(string sourceDirectory, string targetDirectory)
     }
 }
 
-static void CopyFileWithRetry(string sourceFile, string targetFile)
+static void CopyFileIfChanged(string sourceFile, string targetFile)
 {
     Directory.CreateDirectory(Path.GetDirectoryName(targetFile)!);
+    if (File.Exists(targetFile) && FilesAreEqual(sourceFile, targetFile))
+    {
+        return;
+    }
+
     Retry(() => File.Copy(sourceFile, targetFile, overwrite: true));
+}
+
+static bool FilesAreEqual(string sourceFile, string targetFile)
+{
+    try
+    {
+        using var source = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var target = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return SHA256.HashData(source).AsSpan().SequenceEqual(SHA256.HashData(target));
+    }
+    catch (IOException)
+    {
+        return false;
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return false;
+    }
 }
 
 static void DeleteWithRetry(string targetFile)

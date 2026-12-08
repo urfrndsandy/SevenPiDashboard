@@ -32,13 +32,17 @@ public partial class EmojiPicker : UserControl
         ("Flags", "🏳️", new[] { "Flags" })
     };
 
-    private static List<(string Title, List<EmojiCell> Emoji)>? _catalog;
+    private static volatile List<(string Title, List<EmojiCell> Emoji)>? _catalog;
     private static List<EmojiCell>? _searchIndex;
 
     private readonly List<EmojiCategory> _categories = new();
     private readonly List<string> _recent = new();
-    private List<object> _rows = new();
+    private readonly System.Windows.Threading.DispatcherTimer _searchDelay;
     private bool _loaded;
+    // The list is only rebuilt when the recents changed since it was last shown.
+    private bool _recentDirty = true;
+    private int _pendingScrollRow = -1;
+    private ScrollViewer? _scrollViewer;
 
     public event EventHandler<string>? EmojiPicked;
 
@@ -46,10 +50,19 @@ public partial class EmojiPicker : UserControl
     {
         InitializeComponent();
         LoadRecent();
+        _searchDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        _searchDelay.Tick += (_, _) =>
+        {
+            _searchDelay.Stop();
+            RunSearch();
+        };
     }
 
-    /// <summary>Builds the emoji list on first use (parsing the emoji font takes a moment).</summary>
-    public void EnsureLoaded()
+    /// <summary>
+    /// Builds the emoji grid on first use. The emoji list itself loads on a background thread
+    /// (normally already done by EmojiImageCache.WarmUp), so this never blocks the chat.
+    /// </summary>
+    public async void EnsureLoaded()
     {
         if (_loaded)
         {
@@ -57,26 +70,51 @@ public partial class EmojiPicker : UserControl
         }
 
         _loaded = true;
-        LoadingText.Visibility = Visibility.Visible;
-        Dispatcher.BeginInvoke(new Action(() =>
+        try
         {
-            try
+            if (_catalog == null)
             {
-                BuildCatalog();
-                _categories.Clear();
-                _categories.Add(new EmojiCategory("Recent", "🕒"));
-                _categories.AddRange(_catalog!.Select(c => new EmojiCategory(c.Title, CategoryMap.First(m => m.Title == c.Title).Icon)));
-                CategoryBar.ItemsSource = _categories;
-                ShowAll();
-            }
-            catch (Exception ex)
-            {
-                LoadingText.Text = "Emoji could not be loaded: " + ex.Message;
-                return;
+                LoadingText.Visibility = Visibility.Visible;
+                await EmojiImageCache.LoadCatalogAsync();
             }
 
+            _categories.Clear();
+            _categories.Add(new EmojiCategory("Recent", RecentIcon));
+            _categories.AddRange(_catalog!.Select(c => new EmojiCategory(c.Title, CategoryMap.First(m => m.Title == c.Title).Icon)));
+            CategoryBar.ItemsSource = _categories;
+            ShowAll(scroll: true);
             LoadingText.Visibility = Visibility.Collapsed;
-        }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+        catch (Exception ex)
+        {
+            LoadingText.Text = "Emoji could not be loaded: " + ex.Message;
+            LoadingText.Visibility = Visibility.Visible;
+        }
+    }
+
+    private const string RecentIcon = "\U0001F552";
+
+    /// <summary>The emoji shown first when the picker opens (recents, category icons, top of Smileys).</summary>
+    internal static IEnumerable<string> WarmUpTexts()
+    {
+        foreach (var text in LoadRecentFile())
+        {
+            yield return text;
+        }
+
+        yield return RecentIcon;
+        foreach (var (_, icon, _) in CategoryMap)
+        {
+            yield return icon;
+        }
+
+        if (_catalog is { Count: > 0 })
+        {
+            foreach (var cell in _catalog[0].Emoji.Take(Columns * 12))
+            {
+                yield return cell.Text;
+            }
+        }
     }
 
     public void FocusSearch()
@@ -84,7 +122,7 @@ public partial class EmojiPicker : UserControl
         SearchBox.Focus();
     }
 
-    private static void BuildCatalog()
+    internal static void BuildCatalog()
     {
         if (_catalog != null)
         {
@@ -111,8 +149,9 @@ public partial class EmojiPicker : UserControl
             index.AddRange(cells);
         }
 
-        _catalog = catalog;
+        // _catalog last: it is the "ready" flag read by the UI thread.
         _searchIndex = index;
+        _catalog = catalog;
     }
 
     private static bool HasSkinTone(string text)
@@ -132,8 +171,9 @@ public partial class EmojiPicker : UserControl
         return false;
     }
 
-    private void ShowAll()
+    private void ShowAll(bool scroll)
     {
+        _recentDirty = false;
         var rows = new List<object>();
         var recentCells = _recent
             .Select(text => EmojiData.LookupByText.TryGetValue(text, out var e) && e.Renderable ? new EmojiCell(e) : null)
@@ -162,6 +202,11 @@ public partial class EmojiPicker : UserControl
         }
 
         SetRows(rows);
+        if (!scroll)
+        {
+            return;
+        }
+
         SetActiveCategory(_recent.Count > 0 ? _categories[0] : _categories.ElementAtOrDefault(1));
         if (_recent.Count > 0)
         {
@@ -183,18 +228,24 @@ public partial class EmojiPicker : UserControl
 
     private void SetRows(List<object> rows)
     {
-        _rows = rows;
         EmojiList.ItemsSource = rows;
     }
 
     private void ScrollToRow(int row)
     {
-        EmojiList.UpdateLayout();
-        if (FindScrollViewer(EmojiList) is { } viewer)
+        // No forced UpdateLayout() (that stalled the UI): scroll once WPF has laid the list out.
+        _pendingScrollRow = row;
+        Dispatcher.BeginInvoke(new Action(() =>
         {
-            // ScrollUnit=Item: the vertical offset is measured in rows.
-            viewer.ScrollToVerticalOffset(row);
-        }
+            _scrollViewer ??= FindScrollViewer(EmojiList);
+            if (_pendingScrollRow >= 0 && _scrollViewer != null)
+            {
+                // ScrollUnit=Item: the vertical offset is measured in rows.
+                _scrollViewer.ScrollToVerticalOffset(_pendingScrollRow);
+            }
+
+            _pendingScrollRow = -1;
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private static ScrollViewer? FindScrollViewer(DependencyObject root)
@@ -244,7 +295,13 @@ public partial class EmojiPicker : UserControl
 
         if (!string.IsNullOrEmpty(SearchBox.Text))
         {
-            SearchBox.Text = string.Empty; // rebuilds the full list
+            SearchBox.Text = string.Empty;
+            _searchDelay.Stop();
+            ShowAll(scroll: false);
+        }
+        else if (_recentDirty)
+        {
+            ShowAll(scroll: false);
         }
 
         ScrollToRow(category.RowIndex);
@@ -259,10 +316,22 @@ public partial class EmojiPicker : UserControl
             return;
         }
 
+        // Wait for a pause in typing instead of rebuilding the grid on every key.
+        _searchDelay.Stop();
+        _searchDelay.Start();
+    }
+
+    private void RunSearch()
+    {
+        if (_catalog == null)
+        {
+            return;
+        }
+
         var query = SearchBox.Text.Trim();
         if (query.Length == 0)
         {
-            ShowAll();
+            ShowAll(scroll: true);
             return;
         }
 
@@ -279,23 +348,25 @@ public partial class EmojiPicker : UserControl
         ScrollToRow(0);
     }
 
-    private void Cell_Click(object sender, RoutedEventArgs e)
+    private void Row_MouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (sender is FrameworkElement { Tag: EmojiCell cell })
+        if (sender is EmojiRowView row && row.CellAt(e.GetPosition(row)) is { } cell)
         {
+            e.Handled = true;
             Pick(cell.Text);
         }
     }
 
-    private void Cell_RightClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void Row_MouseRightButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: EmojiCell { HasTones: true } cell } target)
+        if (sender is not EmojiRowView row || row.CellAt(e.GetPosition(row)) is not { HasTones: true } cell)
         {
             return;
         }
 
         ToneList.ItemsSource = cell.Tones;
-        TonePopup.PlacementTarget = target;
+        TonePopup.PlacementTarget = row;
+        TonePopup.PlacementRectangle = row.CellBounds(cell);
         TonePopup.IsOpen = true;
         e.Handled = true;
     }
@@ -318,6 +389,7 @@ public partial class EmojiPicker : UserControl
             _recent.RemoveRange(MaxRecent, _recent.Count - MaxRecent);
         }
 
+        _recentDirty = true;
         SaveRecent();
         EmojiPicked?.Invoke(this, text);
     }
@@ -325,38 +397,51 @@ public partial class EmojiPicker : UserControl
     /// <summary>Refresh the "Recent" row (call when the picker is reopened).</summary>
     public void RefreshRecent()
     {
-        if (_catalog != null && string.IsNullOrWhiteSpace(SearchBox.Text))
+        // Only rebuild when an emoji was picked since the list was last built.
+        if (_catalog != null && _categories.Count > 0 && _recentDirty && string.IsNullOrWhiteSpace(SearchBox.Text))
         {
-            ShowAll();
+            ShowAll(scroll: true);
         }
     }
 
     private void LoadRecent()
     {
+        _recent.AddRange(LoadRecentFile());
+    }
+
+    private static IReadOnlyList<string> LoadRecentFile()
+    {
         try
         {
             if (File.Exists(RecentPath))
             {
-                _recent.AddRange(File.ReadAllLines(RecentPath).Where(l => l.Length > 0).Take(MaxRecent));
+                return File.ReadAllLines(RecentPath).Where(l => l.Length > 0).Take(MaxRecent).ToList();
             }
         }
         catch
         {
             // Recents are a convenience only.
         }
+
+        return Array.Empty<string>();
     }
 
     private void SaveRecent()
     {
-        try
+        // Off the UI thread: a slow or roaming AppData folder must not freeze the chat.
+        var snapshot = _recent.ToArray();
+        _ = Task.Run(() =>
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(RecentPath)!);
-            File.WriteAllLines(RecentPath, _recent);
-        }
-        catch
-        {
-            // Ignore: recents are a convenience only.
-        }
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(RecentPath)!);
+                File.WriteAllLines(RecentPath, snapshot);
+            }
+            catch
+            {
+                // Ignore: recents are a convenience only.
+            }
+        });
     }
 }
 
@@ -372,6 +457,7 @@ public sealed class EmojiCategory : INotifyPropertyChanged
 
     public string Title { get; }
     public string Icon { get; }
+    public System.Windows.Media.ImageSource? IconImage => EmojiImageCache.Get(Icon);
     public int RowIndex { get; set; } = -1;
 
     public bool IsActive
@@ -421,6 +507,8 @@ public sealed class EmojiCell
 
     public string Text { get; }
     public string Name { get; }
+    /// <summary>Drawn once and cached; only cells scrolled into view ever ask for it.</summary>
+    public System.Windows.Media.ImageSource? Image => EmojiImageCache.Get(Text);
     public IReadOnlyList<EmojiCell> Tones { get; }
     public bool HasTones => Tones.Count > 1;
     public string ToolTip => HasTones ? Name + " (right-click for skin tones)" : Name;

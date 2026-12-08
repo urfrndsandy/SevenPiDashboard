@@ -18,33 +18,56 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
 
     public UpdateCheckResult CheckForUpdate()
     {
-        if (string.IsNullOrWhiteSpace(settings.UpdateSourceRoot) || !Directory.Exists(settings.UpdateSourceRoot))
-        {
-            return UpdateCheckResult.NotAvailable;
-        }
+        var updatePath = settings.UpdateSourceRoot ?? string.Empty;
+        var localVersion = ReadVersion(Path.Combine(AppContext.BaseDirectory, VersionFileName)).VersionText;
+        var serverVersion = "unknown";
 
-        var serverVersionPath = Path.Combine(settings.UpdateSourceRoot, VersionFileName);
-        if (!File.Exists(serverVersionPath))
+        try
         {
-            return UpdateCheckResult.NotAvailable;
-        }
+            if (string.IsNullOrWhiteSpace(updatePath) || !Directory.Exists(updatePath))
+            {
+                AppendUpdateLog($"event=check_skipped currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\" reason=feed_unavailable");
+                return UpdateCheckResult.NotAvailable;
+            }
 
-        var localVersion = ReadVersion(Path.Combine(AppContext.BaseDirectory, VersionFileName));
-        var serverVersion = ReadVersion(serverVersionPath);
-        if (string.IsNullOrWhiteSpace(serverVersion.VersionText))
+            var serverVersionPath = Path.Combine(updatePath, VersionFileName);
+            if (!File.Exists(serverVersionPath))
+            {
+                AppendUpdateLog($"event=check_skipped currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\" reason=version_file_missing");
+                return UpdateCheckResult.NotAvailable;
+            }
+
+            var publishedVersion = ReadVersion(serverVersionPath);
+            serverVersion = string.IsNullOrWhiteSpace(publishedVersion.VersionText)
+                ? "unknown"
+                : publishedVersion.VersionText;
+            if (serverVersion == "unknown")
+            {
+                AppendUpdateLog($"event=check_skipped currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\" reason=version_missing_or_invalid");
+                return UpdateCheckResult.NotAvailable;
+            }
+
+            if (!IsServerNewer(localVersion, serverVersion))
+            {
+                DeleteAttempt();
+                AppendUpdateLog($"event=no_update currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\"");
+                return UpdateCheckResult.NotAvailable;
+            }
+
+            if (IsSuppressedAttempt(serverVersion))
+            {
+                AppendUpdateLog($"event=update_retry_suppressed currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\" retryAfterMinutes={FailedUpdateRetryDelay.TotalMinutes:0}");
+                return UpdateCheckResult.NotAvailable;
+            }
+
+            AppendUpdateLog($"event=update_available currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\"");
+            return new UpdateCheckResult(true, localVersion, serverVersion, updatePath);
+        }
+        catch (Exception ex)
         {
-            return UpdateCheckResult.NotAvailable;
+            AppendUpdateLog($"event=check_failed currentVersion={localVersion} updatedVersion={serverVersion} updatePath=\"{updatePath}\" error={ex}");
+            throw;
         }
-
-        if (!IsServerNewer(localVersion.VersionText, serverVersion.VersionText))
-        {
-            DeleteAttempt();
-            return UpdateCheckResult.NotAvailable;
-        }
-
-        return IsSuppressedAttempt(serverVersion.VersionText)
-            ? UpdateCheckResult.NotAvailable
-            : new UpdateCheckResult(true, localVersion.VersionText, serverVersion.VersionText, settings.UpdateSourceRoot);
     }
 
     public string PrepareUpdaterCopy()
@@ -58,48 +81,11 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
         var tempDirectory = Path.Combine(Path.GetTempPath(), "SevenPiDashboardUpdater", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDirectory);
 
-        CopyUpdaterRuntime(AppContext.BaseDirectory, tempDirectory);
-
+        // The release publisher produces a self-contained single-file updater.
+        // Copy only that executable so launch does not depend on reading every
+        // file (or unrelated data directory) in the running installation.
+        File.Copy(updaterPath, Path.Combine(tempDirectory, UpdaterExecutableName), overwrite: true);
         return Path.Combine(tempDirectory, UpdaterExecutableName);
-    }
-
-    private static void CopyUpdaterRuntime(string sourceDirectory, string tempDirectory)
-    {
-        foreach (var file in Directory.EnumerateFiles(sourceDirectory))
-        {
-            var fileName = Path.GetFileName(file);
-            if (fileName.Equals("version.json", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            File.Copy(file, Path.Combine(tempDirectory, fileName), overwrite: true);
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(sourceDirectory))
-        {
-            var name = Path.GetFileName(directory);
-            if (name.Equals("logs", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            CopyDirectory(directory, Path.Combine(tempDirectory, name));
-        }
-    }
-
-    private static void CopyDirectory(string sourceDirectory, string targetDirectory)
-    {
-        Directory.CreateDirectory(targetDirectory);
-        foreach (var file in Directory.EnumerateFiles(sourceDirectory))
-        {
-            File.Copy(file, Path.Combine(targetDirectory, Path.GetFileName(file)), overwrite: true);
-        }
-
-        foreach (var directory in Directory.EnumerateDirectories(sourceDirectory))
-        {
-            CopyDirectory(directory, Path.Combine(targetDirectory, Path.GetFileName(directory)));
-        }
     }
     public void LaunchUpdater(UpdateCheckResult update)
     {
@@ -108,27 +94,70 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
             return;
         }
 
-        var updaterPath = PrepareUpdaterCopy();
-        var arguments = $"--source {Quote(update.SourceDirectory)} --target {Quote(AppContext.BaseDirectory)} --app {Quote(DashboardExecutableName)} --watchdog {Quote(WatchdogExecutableName)} --pid {Environment.ProcessId}";
-        WriteAttempt(update.ServerVersion);
+        var targetPath = AppContext.BaseDirectory;
+        AppendUpdateLog($"event=update_launch_requested currentVersion={update.LocalVersion} updatedVersion={update.ServerVersion} updatePath=\"{update.SourceDirectory}\" targetPath=\"{targetPath}\"");
         try
         {
-            var process = Process.Start(new ProcessStartInfo
+            var updaterPath = PrepareUpdaterCopy();
+            WriteAttempt(update.ServerVersion);
+            var startInfo = new ProcessStartInfo
             {
                 FileName = updaterPath,
-                Arguments = arguments,
                 WorkingDirectory = Path.GetDirectoryName(updaterPath),
                 UseShellExecute = false
-            });
+            };
+            startInfo.ArgumentList.Add("--source");
+            startInfo.ArgumentList.Add(update.SourceDirectory);
+            startInfo.ArgumentList.Add("--target");
+            startInfo.ArgumentList.Add(targetPath);
+            startInfo.ArgumentList.Add("--app");
+            startInfo.ArgumentList.Add(DashboardExecutableName);
+            startInfo.ArgumentList.Add("--watchdog");
+            startInfo.ArgumentList.Add(WatchdogExecutableName);
+            startInfo.ArgumentList.Add("--pid");
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+            var process = Process.Start(startInfo);
             if (process == null)
             {
                 throw new InvalidOperationException("The updater process did not start.");
             }
+
+            AppendUpdateLog($"event=updater_process_started currentVersion={update.LocalVersion} updatedVersion={update.ServerVersion} updatePath=\"{update.SourceDirectory}\" targetPath=\"{targetPath}\"");
+        }
+        catch (Exception ex)
+        {
+            DeleteAttempt();
+            AppendUpdateLog($"event=update_launch_failed currentVersion={update.LocalVersion} updatedVersion={update.ServerVersion} updatePath=\"{update.SourceDirectory}\" targetPath=\"{targetPath}\" error={ex}");
+            throw;
+        }
+    }
+
+    private static void AppendUpdateLog(string message)
+    {
+        var entry = $"{DateTimeOffset.Now:O} | {message}{Environment.NewLine}";
+        var installLogPath = Path.Combine(AppContext.BaseDirectory, "logs", "update.log");
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(installLogPath)!);
+            File.AppendAllText(installLogPath, entry);
+            return;
         }
         catch
         {
-            DeleteAttempt();
-            throw;
+            var fallbackPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "7PiDashboard",
+                "logs",
+                "update.log");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(fallbackPath)!);
+                File.AppendAllText(fallbackPath, entry);
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -209,8 +238,6 @@ public sealed class DashboardUpdateService(DatabaseSettings settings)
             _ => string.Join('.', parts)
         };
     }
-
-    private static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
 }
 
 public sealed record UpdateCheckResult(bool IsAvailable, string LocalVersion, string ServerVersion, string SourceDirectory)

@@ -34,7 +34,7 @@ LIMIT 20;", connection);
         while (await reader.ReadAsync(cancellationToken))
         {
             var storedPassword = reader["emp_password"].ToString() ?? string.Empty;
-            if (storedPassword.Length > 0 && string.Equals(password.Trim(), storedPassword.Trim(), StringComparison.Ordinal))
+            if (EmployeePasswords.Verify(password, storedPassword))
             {
                 return new EmployeeRecord(
                     reader["emp_id"].ToString() ?? string.Empty,
@@ -113,5 +113,6 @@ WHERE emp_status = 'Y'
         employee.EmployeeId,
         employee.DisplayName,
         employee.EmailAddress,
-        presence.IsOnline(employee.EmployeeId));
+        presence.IsOnline(employee.EmployeeId),
+        presence.Status(employee.EmployeeId));
 }

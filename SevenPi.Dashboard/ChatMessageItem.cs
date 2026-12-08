@@ -18,8 +18,15 @@ public sealed record ChatMessageItem(
     string? AttachmentContentType = null,
     bool ShowSender = false,
     ImageSource? Thumbnail = null,
-    bool IsSystem = false)
+    bool IsSystem = false,
+    DateTime? EditedAtUtc = null)
 {
+    public bool IsEdited => EditedAtUtc.HasValue;
+    public string EditedText => EditedAtUtc.HasValue ? "Edited " + EditedAtUtc.Value.ToLocalTime().ToString("dd MMM HH:mm") : string.Empty;
+
+    /// <summary>My own stored message with text (captions included) can be corrected.</summary>
+    public bool CanEdit => IsMine && !IsSystem && Id > 0 && HasBody;
+
     /// <summary>A local notice (e.g. "Aldrin requested your attention"), not a stored message.</summary>
     public static ChatMessageItem Notice(string text) =>
         new(0, string.Empty, string.Empty, text, DateTime.Now.ToString("HH:mm"), false, 0, IsSystem: true);

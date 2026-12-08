@@ -13,13 +13,26 @@ namespace SevenPi.Dashboard.Services;
 
 public sealed class ChatClientService : IAsyncDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        // Presence arrives as "online" / "away" / "offline".
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
     private const string ChatCertificateSha256Pin = "BA1CBD6276577FB3C391AC8CBA006D3047766694A5C5441B9CC1F2F59B3F461C";
+    // Inside the company network (office LAN, branch office over IPsec) chat goes straight to the
+    // server with its pinned internal certificate. Anywhere else it goes over the internet to the
+    // public name, which has a normal publicly trusted certificate.
+    private static readonly Uri OfficeServiceUri = new("https://10.10.1.153:5443/");
+    private static readonly Uri PublicServiceUri = new("https://chat.7pi.in:8443/");
+    private static readonly TimeSpan OfficeProbeTimeout = TimeSpan.FromSeconds(2);
+    private readonly Uri? _configuredServiceUri;
+    private volatile Uri _serviceUri = OfficeServiceUri;
     private readonly HttpClient _httpClient;
     // Separate client for file transfers: the normal one gives up after 15 seconds.
     private readonly HttpClient _transferClient;
     private readonly SemaphoreSlim _hubStartLock = new(1, 1);
     private readonly SemaphoreSlim _hubInvokeLock = new(1, 1);
+    private readonly SemaphoreSlim _renewLock = new(1, 1);
     private HubConnection? _hubConnection;
     private CancellationTokenSource? _hubMonitorCancellation;
     private Task? _hubMonitorTask;
@@ -29,21 +42,53 @@ public sealed class ChatClientService : IAsyncDisposable
     private Exception? _lastHubFailure;
     private readonly object _presenceSync = new();
     private readonly HashSet<string> _onlineEmployeeIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _awayEmployeeIds = new(StringComparer.Ordinal);
+
+    // "Away" after this much keyboard/mouse inactivity, or straight away when Windows is locked.
+    private static readonly TimeSpan AwayAfterIdle = TimeSpan.FromMinutes(5);
+    private readonly System.Threading.Timer _idleTimer;
+    private volatile bool _sessionLocked;
+    private bool _reportedAway;
+    private int _reportingAway;
 
     public ChatClientService()
     {
         var serviceUrl = Environment.GetEnvironmentVariable("SEVENPI_CHAT_SERVICE_URL");
-        var baseUri = Uri.TryCreate(serviceUrl, UriKind.Absolute, out var configuredUri)
-            ? configuredUri
-            : new Uri("https://10.10.1.153:5443/");
-        if (!baseUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        if (Uri.TryCreate(serviceUrl, UriKind.Absolute, out var configuredUri))
         {
-            throw new InvalidOperationException("The 7Pi Chat Service URL must use HTTPS.");
+            if (!configuredUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The 7Pi Chat Service URL must use HTTPS.");
+            }
+
+            _configuredServiceUri = configuredUri;
+            _serviceUri = configuredUri;
         }
 
-        var handler = CreatePinnedHandler();
-        _httpClient = new HttpClient(handler) { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(15) };
-        _transferClient = new HttpClient(CreatePinnedHandler()) { BaseAddress = baseUri, Timeout = TimeSpan.FromMinutes(10) };
+        // Requests are written against the office address and re-pointed to whichever address
+        // was picked at sign-in (see SelectServiceAsync).
+        _httpClient = new HttpClient(new ServiceRedirectHandler(this, CreatePinnedHandler())) { BaseAddress = OfficeServiceUri, Timeout = TimeSpan.FromSeconds(15) };
+        _transferClient = new HttpClient(new ServiceRedirectHandler(this, CreatePinnedHandler())) { BaseAddress = OfficeServiceUri, Timeout = TimeSpan.FromMinutes(10) };
+        _idleTimer = new System.Threading.Timer(_ => _ = ReportAwayAsync(force: false), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+        try
+        {
+            Microsoft.Win32.SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
+        }
+        catch
+        {
+            // No session notifications available: idle time alone decides "away".
+        }
+    }
+
+    /// <summary>Online (at the desk), away (idle or locked) or offline (not connected).</summary>
+    public ChatPresence GetPresence(string employeeId)
+    {
+        lock (_presenceSync)
+        {
+            return !_onlineEmployeeIds.Contains(employeeId) ? ChatPresence.Offline
+                : _awayEmployeeIds.Contains(employeeId) ? ChatPresence.Away
+                : ChatPresence.Online;
+        }
     }
 
     public ChatUser? CurrentUser { get; private set; }
@@ -62,6 +107,9 @@ public sealed class ChatClientService : IAsyncDisposable
     public event Action<string>? ConversationChanged;
     public event Action<string, bool>? PresenceChanged;
     public event Action<IReadOnlyList<string>>? PresenceSnapshot;
+    /// <summary>One employee's presence actually changed (raised once per change).</summary>
+    public event Action<string, ChatPresence>? PresenceStatusChanged;
+    public event Action<ChatMessageEdit>? MessageEdited;
     public event Action<ChatTyping>? TypingChanged;
     public event Action<ChatTyping>? TypingStopped;
     public event Action<ChatReadReceipt>? ReadReceipt;
@@ -97,6 +145,7 @@ public sealed class ChatClientService : IAsyncDisposable
 
     private async Task AuthenticateCoreAsync(string userName, string password, CancellationToken cancellationToken)
     {
+        await SelectServiceAsync(cancellationToken);
         var response = await _httpClient.PostAsJsonAsync("api/auth/login", new { userName, password }, JsonOptions, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -164,7 +213,10 @@ public sealed class ChatClientService : IAsyncDisposable
         lock (_presenceSync)
         {
             _onlineEmployeeIds.Clear();
+            _awayEmployeeIds.Clear();
         }
+
+        _reportedAway = false;
     }
 
     public async Task<IReadOnlyList<ChatConversation>> GetConversationsAsync(CancellationToken cancellationToken = default)
@@ -191,11 +243,10 @@ public sealed class ChatClientService : IAsyncDisposable
 
     public async Task<string> CreateConversationAsync(bool isGroup, string? title, IReadOnlyList<string> memberIds, CancellationToken cancellationToken = default)
     {
-        using var response = await _httpClient.PostAsJsonAsync(
-            "api/chat/conversations",
-            new CreateChatConversation(isGroup, title, memberIds),
-            JsonOptions,
-            cancellationToken);
+        using var response = await SendApiAsync(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, "api/chat/conversations")
+        {
+            Content = JsonContent.Create(new CreateChatConversation(isGroup, title, memberIds), options: JsonOptions)
+        }, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, "Could not create the conversation.", cancellationToken);
@@ -208,11 +259,10 @@ public sealed class ChatClientService : IAsyncDisposable
 
     public async Task<ChatReadReceipt> MarkReadAsync(string conversationId, long messageId, CancellationToken cancellationToken = default)
     {
-        using var response = await _httpClient.PostAsJsonAsync(
-            $"api/chat/conversations/{Uri.EscapeDataString(conversationId)}/read",
-            new { lastMessageId = messageId },
-            JsonOptions,
-            cancellationToken);
+        using var response = await SendApiAsync(_httpClient, () => new HttpRequestMessage(HttpMethod.Post, $"api/chat/conversations/{Uri.EscapeDataString(conversationId)}/read")
+        {
+            Content = JsonContent.Create(new { lastMessageId = messageId }, options: JsonOptions)
+        }, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, "Could not update the read status.", cancellationToken);
@@ -231,18 +281,22 @@ public sealed class ChatClientService : IAsyncDisposable
         string? caption,
         CancellationToken cancellationToken = default)
     {
-        using var form = new MultipartFormDataContent();
-        var filePart = new ByteArrayContent(content);
-        filePart.Headers.ContentType = MediaTypeHeaderValue.TryParse(contentType, out var parsedType)
-            ? parsedType
-            : new MediaTypeHeaderValue("application/octet-stream");
-        form.Add(filePart, "file", fileName);
-        form.Add(new StringContent(caption ?? string.Empty), "caption");
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"api/chat/conversations/{Uri.EscapeDataString(conversationId)}/attachments")
+        HttpRequestMessage BuildRequest()
         {
-            Content = form
-        };
-        using var response = await SendTransferAsync(request, cancellationToken);
+            var form = new MultipartFormDataContent();
+            var filePart = new ByteArrayContent(content);
+            filePart.Headers.ContentType = MediaTypeHeaderValue.TryParse(contentType, out var parsedType)
+                ? parsedType
+                : new MediaTypeHeaderValue("application/octet-stream");
+            form.Add(filePart, "file", fileName);
+            form.Add(new StringContent(caption ?? string.Empty), "caption");
+            return new HttpRequestMessage(HttpMethod.Post, $"api/chat/conversations/{Uri.EscapeDataString(conversationId)}/attachments")
+            {
+                Content = form
+            };
+        }
+
+        using var response = await SendApiAsync(_transferClient, BuildRequest, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, "Could not send the file.", cancellationToken);
@@ -254,8 +308,8 @@ public sealed class ChatClientService : IAsyncDisposable
 
     public async Task<byte[]> DownloadAttachmentAsync(string attachmentId, CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"api/chat/attachments/{Uri.EscapeDataString(attachmentId)}");
-        using var response = await SendTransferAsync(request, cancellationToken);
+        using var response = await SendApiAsync(_transferClient,
+            () => new HttpRequestMessage(HttpMethod.Get, $"api/chat/attachments/{Uri.EscapeDataString(attachmentId)}"), cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, "Could not download the file.", cancellationToken);
@@ -264,15 +318,67 @@ public sealed class ChatClientService : IAsyncDisposable
         return await response.Content.ReadAsByteArrayAsync(cancellationToken);
     }
 
-    private Task<HttpResponseMessage> SendTransferAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    /// <summary>
+    /// Sends a request with the current sign-in. If the service no longer knows that sign-in
+    /// (it restarted, or the sign-in timed out) it signs in again with the saved credentials and
+    /// retries once, so the user never sees "session expired" while they are signed in.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendApiAsync(HttpClient client, Func<HttpRequestMessage> buildRequest, CancellationToken cancellationToken)
     {
-        var token = _accessToken ?? throw new InvalidOperationException("Chat is not signed in yet. Try again in a moment.");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return _transferClient.SendAsync(request, cancellationToken);
+        var token = _accessToken;
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            await RenewSessionAsync(token, cancellationToken);
+            token = _accessToken;
+        }
+
+        var response = await SendWithTokenAsync(token);
+        if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized)
+        {
+            return response;
+        }
+
+        response.Dispose();
+        await RenewSessionAsync(token, cancellationToken);
+        return await SendWithTokenAsync(_accessToken);
+
+        Task<HttpResponseMessage> SendWithTokenAsync(string? accessToken)
+        {
+            var request = buildRequest();
+            if (!string.IsNullOrWhiteSpace(accessToken))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            }
+
+            return client.SendAsync(request, cancellationToken);
+        }
+    }
+
+    /// <summary>Signs in again, once, however many requests found the old sign-in rejected at the same time.</summary>
+    private async Task RenewSessionAsync(string? rejectedToken, CancellationToken cancellationToken)
+    {
+        await _renewLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_accessToken) && !string.Equals(_accessToken, rejectedToken, StringComparison.Ordinal))
+            {
+                return; // another request already signed in again
+            }
+
+            await RefreshExpiredSessionAsync(cancellationToken);
+        }
+        finally
+        {
+            _renewLock.Release();
+        }
     }
 
     public Task SendMessageAsync(string conversationId, string body, CancellationToken cancellationToken = default) =>
         InvokeHubAsync("SendMessage", cancellationToken, conversationId, body);
+
+    /// <summary>Changes the text of one of my own messages.</summary>
+    public Task EditMessageAsync(string conversationId, long messageId, string body, CancellationToken cancellationToken = default) =>
+        InvokeHubCoreAsync(connection => connection.InvokeAsync("EditMessage", conversationId, messageId, body, cancellationToken), cancellationToken);
 
     public Task StartTypingAsync(string conversationId, CancellationToken cancellationToken = default) =>
         InvokeHubAsync("StartTyping", cancellationToken, conversationId);
@@ -291,6 +397,15 @@ public sealed class ChatClientService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await _idleTimer.DisposeAsync();
+        try
+        {
+            Microsoft.Win32.SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch;
+        }
+        catch
+        {
+        }
+
         await LogoutAsync();
         _httpClient.Dispose();
         _transferClient.Dispose();
@@ -303,10 +418,11 @@ public sealed class ChatClientService : IAsyncDisposable
             throw new InvalidOperationException("Chat sign-in did not return an access token.");
         }
 
-        var hubUri = new Uri(_httpClient.BaseAddress!, "hubs/chat");
+        var hubUri = new Uri(_serviceUri, "hubs/chat");
         _hubConnection = BuildHubConnection(hubUri);
         await _hubConnection.StartAsync(cancellationToken);
         ConnectionStateChanged?.Invoke(null);
+        _ = ReportAwayAsync(force: true);
     }
 
     private HubConnection BuildHubConnection(Uri hubUri)
@@ -327,6 +443,7 @@ public sealed class ChatClientService : IAsyncDisposable
         connection.On<string>("ConversationChanged", id => ConversationChanged?.Invoke(id));
         connection.On<string, bool>("PresenceChanged", (id, online) =>
         {
+            var before = GetPresence(id);
             lock (_presenceSync)
             {
                 if (online)
@@ -336,16 +453,47 @@ public sealed class ChatClientService : IAsyncDisposable
                 else
                 {
                     _onlineEmployeeIds.Remove(id);
+                    _awayEmployeeIds.Remove(id);
                 }
             }
 
             PresenceChanged?.Invoke(id, online);
+            RaiseIfChanged(id, before);
+        });
+        // Newer chat services also report away: "online", "away" or "offline".
+        connection.On<string, string>("PresenceStatusChanged", (id, status) =>
+        {
+            var before = GetPresence(id);
+            var presence = ChatPresenceText.Parse(status);
+            lock (_presenceSync)
+            {
+                if (presence == ChatPresence.Offline)
+                {
+                    _onlineEmployeeIds.Remove(id);
+                    _awayEmployeeIds.Remove(id);
+                }
+                else
+                {
+                    _onlineEmployeeIds.Add(id);
+                    if (presence == ChatPresence.Away)
+                    {
+                        _awayEmployeeIds.Add(id);
+                    }
+                    else
+                    {
+                        _awayEmployeeIds.Remove(id);
+                    }
+                }
+            }
+
+            RaiseIfChanged(id, before);
         });
         connection.On<string[]>("PresenceSnapshot", ids =>
         {
             lock (_presenceSync)
             {
                 _onlineEmployeeIds.Clear();
+                _awayEmployeeIds.Clear();
                 foreach (var id in ids)
                 {
                     _onlineEmployeeIds.Add(id);
@@ -354,6 +502,23 @@ public sealed class ChatClientService : IAsyncDisposable
 
             PresenceSnapshot?.Invoke(ids);
         });
+        connection.On<string[]>("AwaySnapshot", ids =>
+        {
+            string[] online;
+            lock (_presenceSync)
+            {
+                _awayEmployeeIds.Clear();
+                foreach (var id in ids)
+                {
+                    _awayEmployeeIds.Add(id);
+                }
+
+                online = _onlineEmployeeIds.ToArray();
+            }
+
+            PresenceSnapshot?.Invoke(online);
+        });
+        connection.On<ChatMessageEdit>("MessageEdited", edit => MessageEdited?.Invoke(edit));
         connection.On<ChatTyping>("TypingChanged", typing => TypingChanged?.Invoke(typing));
         connection.On<ChatTyping>("TypingStopped", typing => TypingStopped?.Invoke(typing));
         connection.On<ChatReadReceipt>("ReadReceipt", receipt => ReadReceipt?.Invoke(receipt));
@@ -367,6 +532,8 @@ public sealed class ChatClientService : IAsyncDisposable
         connection.Reconnected += connectionId =>
         {
             ConnectionStateChanged?.Invoke(null);
+            // The server forgot "away" along with the old connection.
+            _ = ReportAwayAsync(force: true);
             return Task.CompletedTask;
         };
         connection.Closed += error =>
@@ -404,7 +571,7 @@ public sealed class ChatClientService : IAsyncDisposable
             {
                 if (string.IsNullOrWhiteSpace(_accessToken) || _hubConnection == null || CurrentUser == null)
                 {
-                    await RefreshExpiredSessionAsync(cancellationToken);
+                    await RenewSessionAsync(_accessToken, cancellationToken);
                 }
                 else if (!IsConnected)
                 {
@@ -416,7 +583,7 @@ public sealed class ChatClientService : IAsyncDisposable
                         && (IsAuthenticationFailure(ex) || IsAuthenticationFailure(_lastHubFailure)))
                     {
                         // The service no longer knows our token (restart or expiry): sign in again.
-                        await RefreshExpiredSessionAsync(cancellationToken);
+                        await RenewSessionAsync(_accessToken, cancellationToken);
                     }
                 }
 
@@ -504,11 +671,14 @@ public sealed class ChatClientService : IAsyncDisposable
                 await oldConnection.DisposeAsync();
             }
 
-            var hubUri = new Uri(_httpClient.BaseAddress!, "hubs/chat");
+            // The laptop may have moved between the office and elsewhere since the last connect.
+            await SelectServiceAsync(cancellationToken);
+            var hubUri = new Uri(_serviceUri, "hubs/chat");
             var recoveredConnection = BuildHubConnection(hubUri);
             _hubConnection = recoveredConnection;
             await recoveredConnection.StartAsync(cancellationToken);
             ConnectionStateChanged?.Invoke(null);
+            _ = ReportAwayAsync(force: true);
         }
         finally
         {
@@ -579,6 +749,7 @@ public sealed class ChatClientService : IAsyncDisposable
                     {
                         await connection.StartAsync(cancellationToken);
                         ConnectionStateChanged?.Invoke(null);
+                        _ = ReportAwayAsync(force: true);
                         return;
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -603,14 +774,160 @@ public sealed class ChatClientService : IAsyncDisposable
         }
     }
 
+    private void RaiseIfChanged(string employeeId, ChatPresence before)
+    {
+        var after = GetPresence(employeeId);
+        if (after != before)
+        {
+            PresenceStatusChanged?.Invoke(employeeId, after);
+        }
+    }
+
+    // ---------------------------------------------------------------- my own away status
+
+    private void SystemEvents_SessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+    {
+        switch (e.Reason)
+        {
+            case Microsoft.Win32.SessionSwitchReason.SessionLock:
+            case Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect:
+            case Microsoft.Win32.SessionSwitchReason.RemoteDisconnect:
+                _sessionLocked = true;
+                break;
+            case Microsoft.Win32.SessionSwitchReason.SessionUnlock:
+            case Microsoft.Win32.SessionSwitchReason.ConsoleConnect:
+            case Microsoft.Win32.SessionSwitchReason.RemoteConnect:
+                _sessionLocked = false;
+                break;
+            default:
+                return;
+        }
+
+        _ = ReportAwayAsync(force: false);
+    }
+
+    /// <summary>
+    /// Tells the server when this user goes idle / locks Windows, and when they come back.
+    /// force: a fresh connection, which the server always starts as "online".
+    /// </summary>
+    private async Task ReportAwayAsync(bool force)
+    {
+        var away = _sessionLocked || IdleTime() >= AwayAfterIdle;
+        if (force)
+        {
+            _reportedAway = false;
+        }
+
+        if (away == _reportedAway)
+        {
+            return;
+        }
+
+        var connection = _hubConnection;
+        if (connection?.State != HubConnectionState.Connected || Interlocked.Exchange(ref _reportingAway, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            await connection.InvokeAsync("SetAway", away);
+            _reportedAway = away;
+        }
+        catch
+        {
+            // Older chat service without away support, or the connection dropped: retried next tick.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _reportingAway, 0);
+        }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    private static TimeSpan IdleTime()
+    {
+        var info = new LastInputInfo { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<LastInputInfo>() };
+        if (!GetLastInputInfo(ref info))
+        {
+            return TimeSpan.Zero;
+        }
+
+        // Both are 32-bit millisecond tick counts; unchecked subtraction survives the 49.7-day wrap.
+        return TimeSpan.FromMilliseconds(unchecked((uint)Environment.TickCount - info.dwTime));
+    }
+
     private static HttpClientHandler CreatePinnedHandler() => new()
     {
         ServerCertificateCustomValidationCallback = (request, certificate, _, policyErrors) =>
             ValidatePinnedChatCertificate(request.RequestUri?.Host ?? string.Empty, certificate, policyErrors)
     };
 
+    /// <summary>
+    /// Uses the office address when the chat server answers on it, otherwise the public name.
+    /// A set SEVENPI_CHAT_SERVICE_URL always wins.
+    /// </summary>
+    private async Task SelectServiceAsync(CancellationToken cancellationToken)
+    {
+        if (_configuredServiceUri != null)
+        {
+            return;
+        }
+
+        _serviceUri = await CanReachAsync(OfficeServiceUri, cancellationToken) ? OfficeServiceUri : PublicServiceUri;
+    }
+
+    private static async Task<bool> CanReachAsync(Uri uri, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(OfficeProbeTimeout);
+        using var client = new System.Net.Sockets.TcpClient();
+        try
+        {
+            await client.ConnectAsync(uri.Host, uri.Port, timeout.Token);
+            return true;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Sends each request to the address chosen at sign-in.</summary>
+    private sealed class ServiceRedirectHandler(ChatClientService owner, HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var target = owner._serviceUri;
+            if (request.RequestUri is { IsAbsoluteUri: true } uri
+                && Uri.Compare(uri, OfficeServiceUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0
+                && Uri.Compare(uri, target, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+            {
+                request.RequestUri = new Uri(target, uri.PathAndQuery.TrimStart('/'));
+            }
+
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
     private static bool ValidatePinnedChatCertificate(string host, X509Certificate? certificate, SslPolicyErrors policyErrors)
     {
+        // The public name has a publicly trusted certificate: normal Windows validation applies
+        // (trusted chain, matching name, not expired or revoked).
+        if (string.Equals(host, PublicServiceUri.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            return certificate != null && policyErrors == SslPolicyErrors.None;
+        }
+
         if (certificate == null
             || !string.Equals(host, "10.10.1.153", StringComparison.OrdinalIgnoreCase)
             || (policyErrors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0)
@@ -647,7 +964,7 @@ public sealed class ChatClientService : IAsyncDisposable
 
     private async Task<T> GetAsync<T>(string path, CancellationToken cancellationToken)
     {
-        using var response = await _httpClient.GetAsync(path, cancellationToken);
+        using var response = await SendApiAsync(_httpClient, () => new HttpRequestMessage(HttpMethod.Get, path), cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateApiExceptionAsync(response, "The chat service request failed.", cancellationToken);

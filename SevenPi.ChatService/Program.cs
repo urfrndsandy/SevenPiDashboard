@@ -8,6 +8,7 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 using SevenPi.ChatService.Hubs;
 using SevenPi.ChatService.Models;
 using SevenPi.ChatService.Services;
+using SevenPi.ChatService.Services.Push;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Host.UseWindowsService(options => options.ServiceName = "SevenPi Chat Service");
@@ -18,6 +19,15 @@ var chatPort = int.TryParse(Environment.GetEnvironmentVariable("SEVENPI_CHAT_POR
 var certificatePath = Environment.GetEnvironmentVariable("SEVENPI_CHAT_TLS_CERTIFICATE");
 var certificatePassword = Environment.GetEnvironmentVariable("SEVENPI_CHAT_TLS_PASSWORD");
 var certificateThumbprint = Environment.GetEnvironmentVariable("SEVENPI_CHAT_TLS_THUMBPRINT");
+// Internet access goes through the nginx reverse proxy (chat.7pi.in:8443 -> this service). Only the
+// proxies listed here may tell the service the visitor's real address (X-Forwarded-For); anyone
+// else sending that header is ignored.
+var trustedProxies = (Environment.GetEnvironmentVariable("SEVENPI_CHAT_TRUSTED_PROXIES") ?? string.Empty)
+    .Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    .Select(value => IPAddress.TryParse(value, out var address)
+        ? address
+        : throw new InvalidOperationException($"SEVENPI_CHAT_TRUSTED_PROXIES contains an invalid IP address: {value}"))
+    .ToArray();
 if (!string.IsNullOrWhiteSpace(certificatePath) && !File.Exists(certificatePath))
 {
     throw new FileNotFoundException("The configured chat service TLS certificate was not found.", certificatePath);
@@ -30,6 +40,7 @@ if (!builder.Environment.IsDevelopment() && string.IsNullOrWhiteSpace(certificat
 
 builder.WebHost.ConfigureKestrel(options =>
 {
+    options.AddServerHeader = false;
     if (string.IsNullOrWhiteSpace(certificatePath) && string.IsNullOrWhiteSpace(certificateThumbprint))
     {
         options.ListenLocalhost(chatPort);
@@ -70,6 +81,10 @@ builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 32 * 
 // failures for the same IP and user name (see LoginAttemptLimiter).
 const string LoginRateLimitPolicy = "login";
 builder.Services.AddSingleton(new LoginAttemptLimiter(maxFailures: 5, window: TimeSpan.FromMinutes(15), lockout: TimeSpan.FromMinutes(15)));
+// Sign-ins from the internet are also limited per account across all addresses, so one account
+// cannot be guessed at from many machines. Office and branch-office sign-ins are not affected.
+var internetAccountAttempts = new InternetLoginLimiter(new LoginAttemptLimiter(maxFailures: 10, window: TimeSpan.FromMinutes(30), lockout: TimeSpan.FromMinutes(30)));
+builder.Services.AddSingleton(internetAccountAttempts);
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -90,11 +105,39 @@ builder.Services.AddRateLimiter(options =>
         }));
 });
 
+// Mobile push (FCM). Off until SEVENPI_CHAT_FCM_SERVICE_ACCOUNT points to the Firebase service-account JSON.
+builder.Services.AddSingleton(provider => new PushNotificationService(
+    () => provider.GetRequiredService<ChatConfiguration>().LoadChatConnectionString(),
+    "chat_push_devices",
+    Environment.GetEnvironmentVariable("SEVENPI_CHAT_FCM_SERVICE_ACCOUNT") ?? string.Empty,
+    provider.GetRequiredService<ILogger<PushNotificationService>>()));
+builder.Services.AddHostedService(provider => provider.GetRequiredService<PushNotificationService>());
+
 var app = builder.Build();
 var sessions = app.Services.GetRequiredService<ChatSessionStore>();
 var presence = app.Services.GetRequiredService<ChatPresenceRegistry>();
 var employees = app.Services.GetRequiredService<EmployeeDirectoryService>();
 var store = app.Services.GetRequiredService<ChatStore>();
+var push = app.Services.GetRequiredService<PushNotificationService>();
+
+if (trustedProxies.Length > 0)
+{
+    // Must run first: the rate limits, sign-in lockouts and /health all go by the caller's address.
+    var forwarding = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
+    {
+        ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
+            | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto,
+        ForwardLimit = 1
+    };
+    forwarding.KnownProxies.Clear();
+    forwarding.KnownNetworks.Clear();
+    foreach (var proxy in trustedProxies)
+    {
+        forwarding.KnownProxies.Add(proxy);
+    }
+
+    app.UseForwardedHeaders(forwarding);
+}
 
 app.UseRateLimiter();
 
@@ -133,13 +176,17 @@ app.Use(async (context, next) =>
     await next(context);
 });
 
-app.MapGet("/health", (ChatSchemaInitializer schema) => Results.Ok(new
-{
-    service = "SevenPi Chat Service",
-    databaseReady = schema.IsReady,
-    onlineUsers = presence.OnlineEmployeeIds().Count,
-    deliveryTicks = store.DeliveryTicksEnabled
-}));
+app.MapGet("/health", (HttpContext context, ChatSchemaInitializer schema) =>
+    // Details stay inside the company network; the internet only learns that the service is up.
+    NetworkAddresses.IsInternal(context.Connection.RemoteIpAddress)
+        ? Results.Ok(new
+        {
+            service = "SevenPi Chat Service",
+            databaseReady = schema.IsReady,
+            onlineUsers = presence.OnlineEmployeeIds().Count,
+            deliveryTicks = store.DeliveryTicksEnabled
+        })
+        : Results.Ok(new { service = "SevenPi Chat Service" }));
 
 app.MapPost("/api/auth/login", async (
     HttpContext context,
@@ -147,6 +194,7 @@ app.MapPost("/api/auth/login", async (
     EmployeeDirectoryService directory,
     ChatSessionStore sessionStore,
     LoginAttemptLimiter loginAttempts,
+    InternetLoginLimiter internetAttempts,
     CancellationToken cancellationToken) =>
 {
     if (request == null || string.IsNullOrWhiteSpace(request.UserName) || string.IsNullOrEmpty(request.Password))
@@ -155,7 +203,15 @@ app.MapPost("/api/auth/login", async (
     }
 
     var attemptKey = (context.Connection.RemoteIpAddress?.ToString() ?? "unknown") + "|" + request.UserName.Trim();
+    var fromInternet = !NetworkAddresses.IsInternal(context.Connection.RemoteIpAddress);
+    var accountKey = request.UserName.Trim();
     var lockout = loginAttempts.GetRemainingLockout(attemptKey);
+    if (fromInternet)
+    {
+        var accountLockout = internetAttempts.Limiter.GetRemainingLockout(accountKey);
+        lockout = accountLockout > lockout ? accountLockout : lockout;
+    }
+
     if (lockout > TimeSpan.Zero)
     {
         var minutes = Math.Max(1, (int)Math.Ceiling(lockout.TotalMinutes));
@@ -168,6 +224,11 @@ app.MapPost("/api/auth/login", async (
     if (user == null)
     {
         loginAttempts.RecordFailure(attemptKey);
+        if (fromInternet)
+        {
+            internetAttempts.Limiter.RecordFailure(accountKey);
+        }
+
         return Results.Unauthorized();
     }
 
@@ -187,6 +248,27 @@ app.MapGet("/api/chat/users", async (HttpContext context, string? query, Cancell
     var user = CurrentUser(context);
     var results = await employees.SearchAsync(query ?? string.Empty, user.EmployeeId, cancellationToken);
     return Results.Ok(results.Select(employees.ToDto));
+});
+
+// The mobile app registers its FCM token after sign-in and removes it at sign-out.
+app.MapPost("/api/chat/devices", async (HttpContext context, PushDeviceRequest request, CancellationToken cancellationToken) =>
+{
+    var user = CurrentUser(context);
+    var token = (request?.Token ?? string.Empty).Trim();
+    if (token.Length is < 20 or > 512)
+    {
+        return Results.BadRequest(new { message = "A valid device token is required." });
+    }
+
+    await push.RegisterAsync(user.EmployeeId, token, string.IsNullOrWhiteSpace(request!.Platform) ? "android" : request.Platform.Trim().ToLowerInvariant()[..Math.Min(16, request.Platform.Trim().Length)], cancellationToken);
+    return Results.Ok(new { registered = true, pushEnabled = push.IsEnabled });
+});
+
+app.MapDelete("/api/chat/devices", async (HttpContext context, string token, CancellationToken cancellationToken) =>
+{
+    var user = CurrentUser(context);
+    if (!string.IsNullOrWhiteSpace(token)) await push.UnregisterAsync(user.EmployeeId, token.Trim(), cancellationToken);
+    return Results.Ok(new { removed = true });
 });
 
 app.MapGet("/api/chat/conversations", async (HttpContext context, CancellationToken cancellationToken) =>
@@ -368,6 +450,7 @@ app.MapPost("/api/chat/conversations/{conversationId}/attachments", async (
             cancellationToken,
             new ChatAttachmentInfo(attachmentId, conversation, fileName, contentType, file.Length, storagePath));
         await hub.Clients.Group(ChatHub.ConversationGroup(conversation)).SendAsync("MessageReceived", message, cancellationToken);
+        await ChatHub.PushNewMessageAsync(store, push, conversation, user.EmployeeId, message.Id, cancellationToken);
         return Results.Ok(message);
     }
     catch (ArgumentException ex)

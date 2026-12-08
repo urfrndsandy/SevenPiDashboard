@@ -4,7 +4,17 @@ param(
     [string]$InstallPath = "C:\Program Files\7Pi\ChatService",
     [Parameter(Mandatory = $true)]
     [string]$TlsThumbprint,
-    [int]$Port = 5443
+    [int]$Port = 5443,
+    # Networks allowed through the firewall: the server's own subnet plus the branch office
+    # reached over the IPsec tunnel.
+    [string[]]$AllowedRemoteAddresses = @("LocalSubnet", "172.16.0.0/24"),
+    # Reverse proxies allowed to pass on the visitor's real address. Internet access
+    # (https://chat.7pi.in:8443) goes through nginx on 10.10.1.156, which forwards to this service.
+    # Use -TrustedProxies @() if there is no proxy.
+    [string[]]$TrustedProxies = @("10.10.1.156"),
+    # Firebase service-account JSON for mobile push notifications. Leave empty to keep push off.
+    # The file is locked down to Administrators, SYSTEM and Network Service (the service account).
+    [string]$FcmServiceAccountFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,12 +69,38 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $resolvedInstallPath) -Fo
 $existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($existingService) {
     if ($existingService.Status -ne "Stopped") {
-        Stop-Service -Name $serviceName -Force
-        (Get-Service -Name $serviceName).WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+        Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
+        try {
+            (Get-Service -Name $serviceName).WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+        }
+        catch {
+            Write-Warning "The chat service is slow to stop; ending its process."
+        }
     }
+
+    # A slow shutdown keeps the service files locked: make sure the process is really gone.
+    $serviceProcessId = (Get-CimInstance Win32_Service -Filter "Name='$serviceName'").ProcessId
+    if ($serviceProcessId -gt 0) {
+        Stop-Process -Id $serviceProcessId -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+
     $backupPath = "$resolvedInstallPath.previous.$(Get-Date -Format 'yyyyMMddHHmmss')"
     if (Test-Path -LiteralPath $resolvedInstallPath) {
-        Move-Item -LiteralPath $resolvedInstallPath -Destination $backupPath
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Move-Item -LiteralPath $resolvedInstallPath -Destination $backupPath -ErrorAction Stop
+                break
+            }
+            catch {
+                if ($attempt -ge 5) {
+                    # Never leave chat down: put the old version back in service before giving up.
+                    Start-Service -Name $serviceName -ErrorAction SilentlyContinue
+                    throw "Could not replace $resolvedInstallPath. Close any window or program using files in that folder and run the installer again. The previous chat service version has been restarted. ($($_.Exception.Message))"
+                }
+                Start-Sleep -Seconds 3
+            }
+        }
     }
 }
 
@@ -104,13 +140,37 @@ try {
         throw "Could not grant Network Service access to the chat attachment folder."
     }
 
+    $serviceEnvironment = @(
+        "SEVENPI_CHAT_TLS_THUMBPRINT=$normalizedThumbprint",
+        "SEVENPI_CHAT_PORT=$Port",
+        "SEVENPI_CHAT_TRUSTED_PROXIES=$($TrustedProxies -join ',')")
+    if (-not [string]::IsNullOrWhiteSpace($FcmServiceAccountFile)) {
+        $resolvedFcmFile = [IO.Path]::GetFullPath($FcmServiceAccountFile)
+        if (-not (Test-Path -LiteralPath $resolvedFcmFile -PathType Leaf)) {
+            throw "The Firebase service-account file was not found: $resolvedFcmFile"
+        }
+        & icacls.exe $resolvedFcmFile /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" "*S-1-5-20:R" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not restrict access to the Firebase service-account file."
+        }
+        $serviceEnvironment += "SEVENPI_CHAT_FCM_SERVICE_ACCOUNT=$resolvedFcmFile"
+    }
+
     $serviceRegistryPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
     New-ItemProperty -Path $serviceRegistryPath -Name Environment -PropertyType MultiString `
-        -Value @("SEVENPI_CHAT_TLS_THUMBPRINT=$normalizedThumbprint", "SEVENPI_CHAT_PORT=$Port") -Force | Out-Null
+        -Value $serviceEnvironment -Force | Out-Null
+    # The proxy must always get through, even if it sits outside the local subnet.
+    $AllowedRemoteAddresses = @($AllowedRemoteAddresses) + @($TrustedProxies) | Select-Object -Unique
     $firewallRule = Get-NetFirewallRule -DisplayName "7Pi Chat Service HTTPS" -ErrorAction SilentlyContinue
     if (-not $firewallRule) {
         New-NetFirewallRule -DisplayName "7Pi Chat Service HTTPS" -Direction Inbound -Action Allow `
-            -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Profile Any | Out-Null
+            -Protocol TCP -LocalPort $Port -RemoteAddress $AllowedRemoteAddresses -Profile Any | Out-Null
+    }
+    else {
+        # Keep an existing rule in step with the allowed networks and port.
+        $firewallRule | Set-NetFirewallRule -Direction Inbound -Action Allow -Profile Any -Enabled True
+        $firewallRule | Get-NetFirewallPortFilter | Set-NetFirewallPortFilter -Protocol TCP -LocalPort $Port
+        $firewallRule | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress $AllowedRemoteAddresses
     }
 
     Start-Service -Name $serviceName

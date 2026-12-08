@@ -1,0 +1,57 @@
+<Window x:Class="SevenPi.Dashboard.AboutWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="About 7Pi Dashboard" Width="600" Height="440"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        Background="#F6F8FB" Icon="pack://application:,,,/app.ico">
+    <Grid Margin="28">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="16" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="20" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center">
+            <Image Source="Assets/7pi-logo.png" Width="54" Height="54" Stretch="Uniform" Margin="0,0,16,0" />
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="7Pi Dashboard" FontSize="26" FontWeight="Bold" Foreground="#17202A" />
+                <TextBlock Text="Desktop operations hub" FontSize="14" Foreground="#667085" Margin="0,3,0,0" />
+            </StackPanel>
+        </StackPanel>
+
+        <Border Grid.Row="2" Background="White" BorderBrush="#D8DEE8" BorderThickness="1" CornerRadius="8" Padding="20">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="150" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="10" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="10" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="10" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="10" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Grid.ColumnSpan="2" Text="Build information" FontSize="16" FontWeight="Bold" Margin="0,0,0,6" />
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Build version" Foreground="#667085" VerticalAlignment="Top" />
+                <TextBlock x:Name="BuildVersionValue" Grid.Row="2" Grid.Column="1" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="4" Grid.Column="0" Text="Published" Foreground="#667085" VerticalAlignment="Top" />
+                <TextBlock x:Name="PublishedValue" Grid.Row="4" Grid.Column="1" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="6" Grid.Column="0" Text="Install folder" Foreground="#667085" VerticalAlignment="Top" />
+                <TextBlock x:Name="InstallPathValue" Grid.Row="6" Grid.Column="1" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="8" Grid.Column="0" Text="Update feed" Foreground="#667085" VerticalAlignment="Top" />
+                <TextBlock x:Name="UpdatePathValue" Grid.Row="8" Grid.Column="1" TextWrapping="Wrap" />
+            </Grid>
+        </Border>
+
+        <Button Grid.Row="4" Content="Close" Width="100" Height="38" HorizontalAlignment="Right"
+                Background="#0F766E" Foreground="White" BorderThickness="0" IsDefault="True" IsCancel="True" />
+    </Grid>
+</Window>

@@ -559,6 +559,11 @@ public partial class MainWindow : Window
         StartWork();
     }
 
+    private void OpenAbout_Click(object sender, RoutedEventArgs e)
+    {
+        new AboutWindow { Owner = this }.ShowDialog();
+    }
+
     private async void UpdateCheckTimer_Tick(object? sender, EventArgs e)
     {
         await CheckForUpdatesAsync();

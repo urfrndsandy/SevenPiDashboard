@@ -1,10 +1,11 @@
 using Microsoft.AspNetCore.SignalR;
 using SevenPi.ChatService.Models;
 using SevenPi.ChatService.Services;
+using SevenPi.ChatService.Services.Push;
 
 namespace SevenPi.ChatService.Hubs;
 
-public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILogger<ChatHub> logger) : Hub
+public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, PushNotificationService push, ILogger<ChatHub> logger) : Hub
 {
     private const string EmployeeContextKey = "SevenPiEmployee";
 
@@ -35,12 +36,11 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
             logger.LogError(ex, "Could not subscribe employee {EmployeeId} to their conversations.", user.EmployeeId);
         }
 
-        var becameOnline = presence.Add(user.EmployeeId, Context.ConnectionId);
+        var (before, after) = presence.Add(user.EmployeeId, Context.ConnectionId);
         await Clients.Caller.SendAsync("PresenceSnapshot", presence.OnlineEmployeeIds(), Context.ConnectionAborted);
-        if (becameOnline)
-        {
-            await Clients.All.SendAsync("PresenceChanged", user.EmployeeId, true, Context.ConnectionAborted);
-        }
+        // Newer dashboards also show who is away; older ones simply ignore this message.
+        await Clients.Caller.SendAsync("AwaySnapshot", presence.AwayEmployeeIds(), Context.ConnectionAborted);
+        await BroadcastPresenceAsync(user.EmployeeId, before, after, Context.ConnectionAborted);
 
         try
         {
@@ -56,6 +56,33 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
         }
 
         await base.OnConnectedAsync();
+    }
+
+    /// <summary>
+    /// Wakes the other members' phones. Data-only: the app fetches the message itself over HTTPS,
+    /// so no message text or sender name passes through Firebase.
+    /// </summary>
+    public static async Task PushNewMessageAsync(ChatStore store, PushNotificationService push, string conversationId, string senderEmployeeId, long messageId, CancellationToken cancellationToken)
+    {
+        if (!push.IsEnabled)
+        {
+            return;
+        }
+
+        try
+        {
+            var recipients = await store.GetOtherMemberIdsAsync(conversationId, senderEmployeeId, cancellationToken);
+            push.Enqueue(recipients, new Dictionary<string, string>
+            {
+                ["type"] = "chat",
+                ["conversationId"] = conversationId,
+                ["messageId"] = messageId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            });
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The message is already delivered; a missed push only means no phone notification.
+        }
     }
 
     public async Task JoinConversation(string conversationId)
@@ -81,6 +108,7 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
         {
             var message = await store.SendMessageAsync(id.ToString("D"), user, body ?? string.Empty, Context.ConnectionAborted);
             await Clients.Group(ConversationGroup(id.ToString("D"))).SendAsync("MessageReceived", message, Context.ConnectionAborted);
+            await PushNewMessageAsync(store, push, id.ToString("D"), user.EmployeeId, message.Id, Context.ConnectionAborted);
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -90,6 +118,60 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
         {
             throw new HubException(ex.Message);
         }
+    }
+
+    /// <summary>Changes the text of one of the caller's own messages and tells everyone in the chat.</summary>
+    public async Task EditMessage(string conversationId, long messageId, string body)
+    {
+        var user = CurrentUser();
+        if (!Guid.TryParse(conversationId, out var id))
+        {
+            throw new HubException("The conversation id is invalid.");
+        }
+
+        try
+        {
+            var edit = await store.EditMessageAsync(id.ToString("D"), user, messageId, body ?? string.Empty, Context.ConnectionAborted);
+            await Clients.Group(ConversationGroup(id.ToString("D"))).SendAsync("MessageEdited", edit, Context.ConnectionAborted);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new HubException(ex.Message);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new HubException(ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new HubException(ex.Message);
+        }
+    }
+
+    /// <summary>The dashboard reports its user idle / workstation locked (true) or back (false).</summary>
+    public async Task SetAway(bool away)
+    {
+        var user = CurrentUser();
+        var (before, after) = presence.SetAway(user.EmployeeId, Context.ConnectionId, away);
+        await BroadcastPresenceAsync(user.EmployeeId, before, after, Context.ConnectionAborted);
+    }
+
+    private async Task BroadcastPresenceAsync(string employeeId, string before, string after, CancellationToken cancellationToken)
+    {
+        if (before == after)
+        {
+            return;
+        }
+
+        // Older dashboards only understand connected / not connected.
+        var wasConnected = before != ChatPresenceRegistry.Offline;
+        var isConnected = after != ChatPresenceRegistry.Offline;
+        if (wasConnected != isConnected)
+        {
+            await Clients.All.SendAsync("PresenceChanged", employeeId, isConnected, cancellationToken);
+        }
+
+        await Clients.All.SendAsync("PresenceStatusChanged", employeeId, after, cancellationToken);
     }
 
     // One buzz per sender per conversation every 15 seconds, so it can't be used to spam someone.
@@ -165,9 +247,10 @@ public sealed class ChatHub(ChatStore store, ChatPresenceRegistry presence, ILog
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
-        if (Context.Items[EmployeeContextKey] is SessionIdentity user && presence.Remove(user.EmployeeId, Context.ConnectionId))
+        if (Context.Items[EmployeeContextKey] is SessionIdentity user)
         {
-            await Clients.All.SendAsync("PresenceChanged", user.EmployeeId, false);
+            var (before, after) = presence.Remove(user.EmployeeId, Context.ConnectionId);
+            await BroadcastPresenceAsync(user.EmployeeId, before, after, CancellationToken.None);
         }
 
         await base.OnDisconnectedAsync(exception);

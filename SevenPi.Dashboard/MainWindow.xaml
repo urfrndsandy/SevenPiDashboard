@@ -97,6 +97,7 @@
                     <TextBlock Text="Welcome" Margin="0,0,18,0" Foreground="{StaticResource MutedBrush}" />
                     <TextBlock Text="Project Management" Margin="0,0,18,0" Foreground="{StaticResource MutedBrush}" />
                     <TextBlock Text="Messages" Margin="0,0,18,0" Foreground="{StaticResource MutedBrush}" />
+                    <Button Content="About" Style="{StaticResource GhostButton}" Click="OpenAbout_Click" Margin="0,0,10,0" />
                     <Button Content="Logout" Style="{StaticResource GhostButton}" Click="Logout_Click" Visibility="{Binding DashboardVisibility}" />
                 </StackPanel>
             </DockPanel>

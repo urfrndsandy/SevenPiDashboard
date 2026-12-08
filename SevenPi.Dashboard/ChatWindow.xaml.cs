@@ -80,8 +80,9 @@ public partial class ChatWindow : Window
 
         _chat.MessageReceived += Chat_MessageReceived;
         _chat.ConversationChanged += Chat_ConversationChanged;
-        _chat.PresenceChanged += Chat_PresenceChanged;
+        _chat.PresenceStatusChanged += Chat_PresenceStatusChanged;
         _chat.PresenceSnapshot += Chat_PresenceSnapshot;
+        _chat.MessageEdited += Chat_MessageEdited;
         _chat.TypingChanged += Chat_TypingChanged;
         _chat.TypingStopped += Chat_TypingStopped;
         _chat.ReadReceipt += Chat_ReadReceipt;
@@ -89,6 +90,8 @@ public partial class ChatWindow : Window
         Activated += ChatWindow_Activated;
         _chat.ConnectionStateChanged += Chat_ConnectionStateChanged;
         Closed += ChatWindow_Closed;
+        // Prepare the emoji picker in idle time so the first click on 😊 opens instantly.
+        Loaded += (_, _) => EmojiImageCache.WarmUp(Dispatcher);
         if (showRoster)
         {
             Loaded += async (_, _) =>
@@ -124,6 +127,7 @@ public partial class ChatWindow : Window
     {
         var userIsHere = IsUserViewingMessages;
         ShowWithoutActivating();
+        conversation = WithPresence(conversation);
 
         var existing = OpenConversations.FirstOrDefault(item => item.Id.Equals(conversation.Id, StringComparison.OrdinalIgnoreCase));
         var target = existing ?? conversation;
@@ -160,9 +164,34 @@ public partial class ChatWindow : Window
 
         if (!IsActive)
         {
+            // Covered by other windows: lift it on top so the message is seen, without taking the
+            // keyboard away from whatever the user is typing in.
+            BringToFrontWithoutFocus();
             ChatAttention.FlashTaskbar(this);
         }
     }
+
+    private void BringToFrontWithoutFocus()
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        const uint flags = 0x0001 | 0x0002 | 0x0010; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        // Topmost then back: the window ends up above all normal windows. Windows lets a
+        // background app do this, unlike activating itself.
+        SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0, flags);  // HWND_TOPMOST
+        if (!Topmost)
+        {
+            SetWindowPos(handle, new IntPtr(-2), 0, 0, 0, 0, flags);  // HWND_NOTOPMOST
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
 
     private void ShowWithoutActivating()
     {
@@ -222,7 +251,8 @@ public partial class ChatWindow : Window
                     : Array.Empty<string>(),
                 // The server reports presence with each contact; combine it with the live hub cache
                 // so a missed snapshot cannot leave everyone showing as offline.
-                IsOnline = contact.IsOnline || _chat.IsUserOnline(contact.EmployeeId)
+                IsOnline = contact.IsOnline || _chat.IsUserOnline(contact.EmployeeId),
+                Presence = CombinePresence(contact)
             }));
             _contactsLoaded = true;
             ApplyContactFilter();
@@ -363,6 +393,7 @@ public partial class ChatWindow : Window
 
     private async Task OpenConversationTabAsync(ChatConversation conversation)
     {
+        conversation = WithPresence(conversation);
         var existing = OpenConversations.FirstOrDefault(item => item.Id.Equals(conversation.Id, StringComparison.OrdinalIgnoreCase));
         var target = existing ?? conversation;
         _suppressTabSelectionEvents = true;
@@ -428,6 +459,7 @@ public partial class ChatWindow : Window
     {
         if (_currentConversation?.Id != conversation.Id)
         {
+            CancelEdit();
             await StopTypingAsync();
         }
 
@@ -524,7 +556,7 @@ public partial class ChatWindow : Window
             var previousId = _currentConversation?.Id;
             var conversations = await _chat.GetConversationsAsync();
             _allConversations.Clear();
-            _allConversations.AddRange(conversations);
+            _allConversations.AddRange(conversations.Select(WithPresence));
             ApplyConversationFilter(previousId);
             EmptyStatusText.Text = conversations.Count == 0 ? "No conversations yet. Start a chat to get going." : string.Empty;
 
@@ -647,6 +679,12 @@ public partial class ChatWindow : Window
             return;
         }
 
+        if (_editingMessage != null)
+        {
+            await SaveEditAsync();
+            return;
+        }
+
         var conversation = _currentConversation;
         _sending = true;
         SendButton.IsEnabled = false;
@@ -703,6 +741,26 @@ public partial class ChatWindow : Window
             return;
         }
 
+        if (e.Key == Key.Escape && _editingMessage != null)
+        {
+            e.Handled = true;
+            CancelEdit();
+            return;
+        }
+
+        // Up in an empty box edits my last message, like Slack / Teams.
+        if (e.Key == Key.Up && MessageInput.Text.Length == 0 && _editingMessage == null && PendingAttachments.Count == 0)
+        {
+            var last = Messages.LastOrDefault(item => item.CanEdit);
+            if (last != null)
+            {
+                e.Handled = true;
+                BeginEdit(last);
+            }
+
+            return;
+        }
+
         if (e.Key != Key.Enter && e.Key != Key.Return)
         {
             return;
@@ -719,6 +777,12 @@ public partial class ChatWindow : Window
 
     private async void MessageInput_TextChanged(object sender, TextChangedEventArgs e)
     {
+        if (_editingMessage != null)
+        {
+            // Correcting an old message is not "typing" a new one.
+            return;
+        }
+
         if (_currentConversation == null || string.IsNullOrWhiteSpace(MessageInput.Text))
         {
             await StopTypingAsync();
@@ -812,37 +876,129 @@ public partial class ChatWindow : Window
         Dispatcher.BeginInvoke(new Action(async () => await RefreshConversationsAsync()));
     }
 
-    private void Chat_PresenceChanged(string employeeId, bool online)
-    {
-        Dispatcher.BeginInvoke(new Action(async () =>
-        {
-            for (var index = 0; index < _allContacts.Count; index++)
-            {
-                if (_allContacts[index].EmployeeId.Equals(employeeId, StringComparison.OrdinalIgnoreCase))
-                {
-                    _allContacts[index] = _allContacts[index] with { IsOnline = online };
-                    break;
-                }
-            }
+    // ---------------------------------------------------------------- presence (online / away / offline)
 
-            ApplyContactFilter();
-            await RefreshConversationsAsync(_currentConversation?.Id);
-        }));
+    private ChatPresence CombinePresence(ChatUser contact)
+    {
+        var live = _chat.GetPresence(contact.EmployeeId);
+        if (live != ChatPresence.Offline)
+        {
+            return live;
+        }
+
+        // Hub snapshot not in yet: fall back to what the server put on the contact.
+        return contact.Presence != ChatPresence.Offline ? contact.Presence
+            : contact.IsOnline ? ChatPresence.Online
+            : ChatPresence.Offline;
+    }
+
+    /// <summary>Direct chat: the other person's presence. Group: the most present member.</summary>
+    private ChatConversation WithPresence(ChatConversation conversation)
+    {
+        ChatPresence presence;
+        if (conversation.ParticipantIds is { Count: > 0 } ids)
+        {
+            presence = ids.Select(_chat.GetPresence).DefaultIfEmpty(ChatPresence.Offline).Max();
+        }
+        else
+        {
+            // Older chat service without participant ids.
+            presence = conversation.HasOnlineParticipant ? ChatPresence.Online : ChatPresence.Offline;
+        }
+
+        return conversation.Presence == presence ? conversation : conversation with { Presence = presence };
+    }
+
+    private void Chat_PresenceStatusChanged(string employeeId, ChatPresence presence)
+    {
+        Dispatcher.BeginInvoke(new Action(ApplyPresence), DispatcherPriority.Background);
     }
 
     private void Chat_PresenceSnapshot(IReadOnlyList<string> onlineEmployeeIds)
     {
+        Dispatcher.BeginInvoke(new Action(ApplyPresence), DispatcherPriority.Background);
+    }
+
+    private bool _presenceRefreshQueued;
+
+    /// <summary>
+    /// Repaints every presence badge from the live hub cache. Purely local (no server round trip),
+    /// and several changes arriving together collapse into one repaint.
+    /// </summary>
+    private void ApplyPresence()
+    {
+        if (_presenceRefreshQueued)
+        {
+            return;
+        }
+
+        _presenceRefreshQueued = true;
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            var onlineIds = new HashSet<string>(onlineEmployeeIds, StringComparer.OrdinalIgnoreCase);
+            _presenceRefreshQueued = false;
+            var contactsChanged = false;
             for (var index = 0; index < _allContacts.Count; index++)
             {
                 var contact = _allContacts[index];
-                _allContacts[index] = contact with { IsOnline = onlineIds.Contains(contact.EmployeeId) };
+                var presence = _chat.GetPresence(contact.EmployeeId);
+                if (presence != contact.Presence)
+                {
+                    _allContacts[index] = contact with { Presence = presence, IsOnline = presence != ChatPresence.Offline };
+                    contactsChanged = true;
+                }
             }
 
-            ApplyContactFilter();
-        }));
+            if (contactsChanged && _contactsLoaded)
+            {
+                ApplyContactFilter();
+            }
+
+            var conversationsChanged = false;
+            for (var index = 0; index < _allConversations.Count; index++)
+            {
+                var updated = WithPresence(_allConversations[index]);
+                if (!ReferenceEquals(updated, _allConversations[index]))
+                {
+                    _allConversations[index] = updated;
+                    conversationsChanged = true;
+                }
+            }
+
+            if (!conversationsChanged)
+            {
+                return;
+            }
+
+            ApplyConversationFilter(_currentConversation?.Id);
+            _suppressTabSelectionEvents = true;
+            try
+            {
+                var activeTabId = (OpenChatTabs.SelectedItem as ChatConversation)?.Id;
+                for (var index = 0; index < OpenConversations.Count; index++)
+                {
+                    var updated = WithPresence(OpenConversations[index]);
+                    if (!ReferenceEquals(updated, OpenConversations[index]))
+                    {
+                        OpenConversations[index] = updated;
+                    }
+                }
+
+                if (activeTabId != null)
+                {
+                    OpenChatTabs.SelectedItem = OpenConversations.FirstOrDefault(item => item.Id.Equals(activeTabId, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            finally
+            {
+                _suppressTabSelectionEvents = false;
+            }
+
+            if (_currentConversation != null)
+            {
+                _currentConversation = WithPresence(_currentConversation);
+                UpdateConversationStatus(_currentConversation);
+            }
+        }), DispatcherPriority.Background);
     }
 
     private void Chat_TypingChanged(ChatTyping typing)
@@ -999,13 +1155,15 @@ public partial class ChatWindow : Window
 
     private void UpdateConversationStatus(ChatConversation conversation)
     {
+        var withPresence = WithPresence(conversation);
+        ConversationPresence.Presence = withPresence.Presence;
         if (conversation.IsGroup)
         {
             ConversationStatusText.Text = conversation.Participants;
         }
         else
         {
-            ConversationStatusText.Text = conversation.HasOnlineParticipant ? "Online" : "Offline";
+            ConversationStatusText.Text = withPresence.PresenceText;
         }
     }
 
@@ -1035,7 +1193,8 @@ public partial class ChatWindow : Window
             message.AttachmentSize,
             message.AttachmentContentType,
             ShowSender: !isMine && _currentConversation?.IsGroup == true,
-            Thumbnail: message.AttachmentId != null && _thumbnailCache.TryGetValue(message.AttachmentId, out var cached) ? cached : null);
+            Thumbnail: message.AttachmentId != null && _thumbnailCache.TryGetValue(message.AttachmentId, out var cached) ? cached : null,
+            EditedAtUtc: message.EditedAtUtc);
     }
 
     // ---------------------------------------------------------------- attachments
@@ -1176,6 +1335,13 @@ public partial class ChatWindow : Window
 
     private void CopyMessageMenu_Click(object sender, RoutedEventArgs e)
     {
+        // Part of the message highlighted: copy just that; otherwise the whole message.
+        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: ChatMessageText { HasSelection: true } text } })
+        {
+            text.CopySelection();
+            return;
+        }
+
         if (sender is FrameworkElement { DataContext: ChatMessageItem item } && item.HasBody)
         {
             try
@@ -1184,6 +1350,128 @@ public partial class ChatWindow : Window
             }
             catch
             {
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- editing sent messages
+
+    private ChatMessageItem? _editingMessage;
+    private string _draftBeforeEdit = string.Empty;
+
+    private void EditMessageMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: ChatMessageItem item } && item.CanEdit)
+        {
+            BeginEdit(item);
+        }
+    }
+
+    private void CancelEdit_Click(object sender, RoutedEventArgs e)
+    {
+        CancelEdit();
+        FocusComposer();
+    }
+
+    private async void BeginEdit(ChatMessageItem item)
+    {
+        if (_editingMessage == null)
+        {
+            _draftBeforeEdit = MessageInput.Text;
+            await StopTypingAsync();
+        }
+
+        _editingMessage = item;
+        EditOriginalText.Text = item.Body.ReplaceLineEndings(" ");
+        EditBanner.Visibility = Visibility.Visible;
+        SendButton.Content = "Save";
+        MessageInput.Text = item.Body;
+        MessageInput.CaretIndex = MessageInput.Text.Length;
+        MessageInput.Focus();
+    }
+
+    private void CancelEdit()
+    {
+        if (_editingMessage == null)
+        {
+            return;
+        }
+
+        _editingMessage = null;
+        EditBanner.Visibility = Visibility.Collapsed;
+        SendButton.Content = "Send";
+        MessageInput.Text = _draftBeforeEdit;
+        MessageInput.CaretIndex = MessageInput.Text.Length;
+        _draftBeforeEdit = string.Empty;
+    }
+
+    private async Task SaveEditAsync()
+    {
+        var item = _editingMessage;
+        var conversation = _currentConversation;
+        if (item == null || conversation == null)
+        {
+            CancelEdit();
+            return;
+        }
+
+        var text = MessageInput.Text.Trim();
+        if (text == item.Body.Trim())
+        {
+            CancelEdit();
+            return;
+        }
+
+        if (text.Length == 0 && !item.HasAttachment)
+        {
+            ConversationStatusText.Text = "A message cannot be empty. Press Esc to keep it as it was.";
+            return;
+        }
+
+        _sending = true;
+        SendButton.IsEnabled = false;
+        try
+        {
+            await _chat.EditMessageAsync(conversation.Id, item.Id, text);
+            ApplyEdit(new ChatMessageEdit(conversation.Id, item.Id, text, DateTime.UtcNow));
+            CancelEdit();
+            UpdateConversationStatus(conversation);
+        }
+        catch (Exception ex)
+        {
+            ConversationStatusText.Text = "Could not edit the message: " + HubErrorText(ex);
+        }
+        finally
+        {
+            _sending = false;
+            SendButton.IsEnabled = true;
+            MessageInput.Focus();
+        }
+    }
+
+    private void Chat_MessageEdited(ChatMessageEdit edit)
+    {
+        Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            ApplyEdit(edit);
+            // The chat list preview may show the old text.
+            await RefreshConversationsAsync(_currentConversation?.Id);
+        }));
+    }
+
+    private void ApplyEdit(ChatMessageEdit edit)
+    {
+        if (_currentConversation?.Id.Equals(edit.ConversationId, StringComparison.OrdinalIgnoreCase) != true)
+        {
+            return;
+        }
+
+        for (var index = 0; index < Messages.Count; index++)
+        {
+            if (Messages[index].Id == edit.MessageId && !Messages[index].IsSystem)
+            {
+                Messages[index] = Messages[index] with { Body = edit.Body, EditedAtUtc = edit.EditedAtUtc };
+                break;
             }
         }
     }
@@ -1549,8 +1837,9 @@ public partial class ChatWindow : Window
         _typingStopTimer.Stop();
         _chat.MessageReceived -= Chat_MessageReceived;
         _chat.ConversationChanged -= Chat_ConversationChanged;
-        _chat.PresenceChanged -= Chat_PresenceChanged;
+        _chat.PresenceStatusChanged -= Chat_PresenceStatusChanged;
         _chat.PresenceSnapshot -= Chat_PresenceSnapshot;
+        _chat.MessageEdited -= Chat_MessageEdited;
         _chat.TypingChanged -= Chat_TypingChanged;
         _chat.TypingStopped -= Chat_TypingStopped;
         _chat.ReadReceipt -= Chat_ReadReceipt;

@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS chat_attachments (
     KEY ix_chat_attachments_conversation (conversation_id),
     CONSTRAINT fk_chat_attachment_message FOREIGN KEY (message_id)
         REFERENCES chat_messages(message_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+            // Edited text lives in its own table for the same reason (no ALTER on chat_messages).
+            // The original body stays in chat_messages untouched.
+            @"
+CREATE TABLE IF NOT EXISTS chat_message_edits (
+    message_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    conversation_id CHAR(36) NOT NULL,
+    body TEXT NOT NULL,
+    edited_at_utc DATETIME(6) NOT NULL,
+    edit_count INT UNSIGNED NOT NULL DEFAULT 1,
+    KEY ix_chat_message_edits_conversation (conversation_id),
+    CONSTRAINT fk_chat_edit_message FOREIGN KEY (message_id)
+        REFERENCES chat_messages(message_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
         };
 
@@ -215,9 +228,10 @@ SELECT c.conversation_id, c.conversation_type, COALESCE(c.title, '') AS title,
        COALESCE((SELECT GROUP_CONCAT(m.employee_id SEPARATOR ',')
                  FROM chat_conversation_members m
                  WHERE m.conversation_id = c.conversation_id AND m.employee_id <> @employeeId), '') AS participant_ids,
-       (SELECT CASE WHEN msg.body <> '' THEN msg.body
+       (SELECT CASE WHEN COALESCE(edit.body, msg.body) <> '' THEN COALESCE(edit.body, msg.body)
                     ELSE CONCAT('📎 ', COALESCE((SELECT att.file_name FROM chat_attachments att WHERE att.message_id = msg.message_id LIMIT 1), 'Attachment')) END
-        FROM chat_messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message,
+        FROM chat_messages msg LEFT JOIN chat_message_edits edit ON edit.message_id = msg.message_id
+        WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message,
        (SELECT msg.sent_at_utc FROM chat_messages msg WHERE msg.conversation_id = c.conversation_id ORDER BY msg.message_id DESC LIMIT 1) AS last_message_at,
        (SELECT COUNT(*) FROM chat_messages unread
         WHERE unread.conversation_id = c.conversation_id
@@ -255,7 +269,8 @@ ORDER BY COALESCE(last_message_at, c.created_at_utc) DESC;", connection);
                 sentAt,
                 Convert.ToInt32(reader["unread_count"]),
                 participantIds.Any(presence.IsOnline),
-                Convert.ToInt64(reader["last_read_message_id"])));
+                Convert.ToInt64(reader["last_read_message_id"]),
+                participantIds));
         }
 
         return conversations;
@@ -382,7 +397,8 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
             ? "GREATEST(receivers.last_delivered_message_id, receivers.last_read_message_id) >= msg.message_id"
             : "receivers.last_read_message_id >= msg.message_id";
         var query = (beforeMessageId.HasValue
-            ? @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name, msg.body, msg.sent_at_utc,
+            ? @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name,
+                       COALESCE(edit.body, msg.body) AS body, msg.sent_at_utc, edit.edited_at_utc,
                        att.attachment_id, att.file_name AS attachment_name, att.size_bytes AS attachment_size, att.content_type AS attachment_type,
                        (SELECT COUNT(*) FROM chat_conversation_members readers
                         WHERE readers.conversation_id = msg.conversation_id
@@ -397,9 +413,11 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                           AND recipients.employee_id <> msg.sender_employee_id) AS recipient_count
                 FROM chat_messages msg
                 LEFT JOIN chat_attachments att ON att.message_id = msg.message_id
+                LEFT JOIN chat_message_edits edit ON edit.message_id = msg.message_id
                 WHERE msg.conversation_id = @conversationId AND msg.message_id < @beforeId
                 ORDER BY msg.message_id DESC LIMIT @pageSize;"
-            : @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name, msg.body, msg.sent_at_utc,
+            : @"SELECT msg.message_id, msg.conversation_id, msg.sender_employee_id, msg.sender_display_name,
+                       COALESCE(edit.body, msg.body) AS body, msg.sent_at_utc, edit.edited_at_utc,
                        att.attachment_id, att.file_name AS attachment_name, att.size_bytes AS attachment_size, att.content_type AS attachment_type,
                        (SELECT COUNT(*) FROM chat_conversation_members readers
                         WHERE readers.conversation_id = msg.conversation_id
@@ -414,6 +432,7 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                           AND recipients.employee_id <> msg.sender_employee_id) AS recipient_count
                 FROM chat_messages msg
                 LEFT JOIN chat_attachments att ON att.message_id = msg.message_id
+                LEFT JOIN chat_message_edits edit ON edit.message_id = msg.message_id
                 WHERE msg.conversation_id = @conversationId
                 ORDER BY msg.message_id DESC LIMIT @pageSize;").Replace("{DeliveredExpression}", deliveredExpression);
 
@@ -442,7 +461,8 @@ SELECT 1 FROM chat_conversation_members WHERE conversation_id = @conversationId 
                 NullIfEmpty(ReadString(reader, "attachment_id")),
                 NullIfEmpty(ReadString(reader, "attachment_name")),
                 reader["attachment_size"] == DBNull.Value ? 0 : Convert.ToInt64(reader["attachment_size"]),
-                NullIfEmpty(ReadString(reader, "attachment_type"))));
+                NullIfEmpty(ReadString(reader, "attachment_type")),
+                reader["edited_at_utc"] is DateTime editedAt ? DateTime.SpecifyKind(editedAt, DateTimeKind.Utc) : null));
         }
 
         messages.Reverse();
@@ -553,6 +573,71 @@ WHERE conversation_id = @conversationId AND employee_id = @employeeId;", connect
         return new ChatMessageDto(
             id, conversationId, sender.EmployeeId, sender.DisplayName, content, sentAt, 0, deliveredNow.Count, recipients.Count,
             attachment?.AttachmentId, attachment?.FileName, attachment?.SizeBytes ?? 0, attachment?.ContentType);
+    }
+
+    /// <summary>
+    /// Replaces the text of one of the editor's own messages. A message with a file may have its
+    /// caption cleared; a text-only message must keep some text.
+    /// </summary>
+    public async Task<ChatMessageEditDto> EditMessageAsync(
+        string conversationId,
+        SessionIdentity editor,
+        long messageId,
+        string body,
+        CancellationToken cancellationToken)
+    {
+        var content = (body ?? string.Empty).Trim();
+        if (content.Length > configuration.MaxMessageLength)
+        {
+            throw new ArgumentException($"Messages are limited to {configuration.MaxMessageLength} characters.", nameof(body));
+        }
+
+        await using var connection = new MySqlConnection(ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using (var lookup = new MySqlCommand(@"
+SELECT msg.sender_employee_id,
+       EXISTS (SELECT 1 FROM chat_attachments att WHERE att.message_id = msg.message_id) AS has_attachment,
+       EXISTS (SELECT 1 FROM chat_conversation_members mem
+               WHERE mem.conversation_id = msg.conversation_id AND mem.employee_id = @employeeId) AS is_member
+FROM chat_messages msg
+WHERE msg.message_id = @messageId AND msg.conversation_id = @conversationId
+LIMIT 1;", connection))
+        {
+            lookup.Parameters.AddWithValue("@messageId", messageId);
+            lookup.Parameters.AddWithValue("@conversationId", conversationId);
+            lookup.Parameters.AddWithValue("@employeeId", editor.EmployeeId);
+            await using var reader = await lookup.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                throw new InvalidOperationException("That message no longer exists.");
+            }
+
+            if (Convert.ToInt64(reader["is_member"]) == 0
+                || !string.Equals(ReadString(reader, "sender_employee_id"), editor.EmployeeId, StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException("You can only edit your own messages.");
+            }
+
+            if (content.Length == 0 && Convert.ToInt64(reader["has_attachment"]) == 0)
+            {
+                throw new ArgumentException("A message cannot be empty.", nameof(body));
+            }
+        }
+
+        var editedAt = DateTime.UtcNow;
+        await using (var upsert = new MySqlCommand(@"
+INSERT INTO chat_message_edits (message_id, conversation_id, body, edited_at_utc, edit_count)
+VALUES (@messageId, @conversationId, @body, @editedAt, 1)
+ON DUPLICATE KEY UPDATE body = VALUES(body), edited_at_utc = VALUES(edited_at_utc), edit_count = edit_count + 1;", connection))
+        {
+            upsert.Parameters.AddWithValue("@messageId", messageId);
+            upsert.Parameters.AddWithValue("@conversationId", conversationId);
+            upsert.Parameters.AddWithValue("@body", content);
+            upsert.Parameters.AddWithValue("@editedAt", editedAt);
+            await upsert.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        return new ChatMessageEditDto(conversationId, messageId, content, editedAt);
     }
 
     /// <summary>Returns the attachment only if the employee is a member of its conversation.</summary>
