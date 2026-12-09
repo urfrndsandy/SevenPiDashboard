@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -48,6 +49,9 @@ import com.sevenpi.app.ui.mail.MailboxScreen
 import com.sevenpi.app.ui.mail.MessageScreen
 import com.sevenpi.app.ui.newchat.NewChatScreen
 import com.sevenpi.app.ui.theme.SevenPiTheme
+import com.sevenpi.app.ui.work.AssignScreen
+import com.sevenpi.app.ui.work.CreateShipmentScreen
+import com.sevenpi.app.ui.work.WorkScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -91,6 +95,8 @@ class MainActivity : ComponentActivity() {
         val chatUnread = conversations.sumOf { it.unreadCount }
         val inboxUnread = folders.firstOrNull { it.role == "inbox" }?.unread ?: 0
         val route = nav.currentBackStackEntryAsState().value?.destination?.route
+        val emailAllowed = session?.canUseEmail == true
+        val tabs = setOf("conversations", "work", "mail")
 
         LaunchedEffect(pendingConversation) {
             pendingConversation?.let {
@@ -108,7 +114,7 @@ class MainActivity : ComponentActivity() {
         Scaffold(
             contentWindowInsets = WindowInsets(0),
             bottomBar = {
-                if (route == "conversations" || route == "mail") NavigationBar {
+                if (route in tabs) NavigationBar {
                     NavigationBarItem(
                         selected = route == "conversations",
                         onClick = { switchTab("conversations") },
@@ -116,6 +122,13 @@ class MainActivity : ComponentActivity() {
                         label = { Text("Chats") },
                     )
                     NavigationBarItem(
+                        selected = route == "work",
+                        onClick = { switchTab("work") },
+                        icon = { Icon(Icons.Filled.Work, null) },
+                        label = { Text("Work") },
+                    )
+                    // Email is for team positions ranked 1 and 2 for now.
+                    if (emailAllowed) NavigationBarItem(
                         selected = route == "mail",
                         onClick = { switchTab("mail") },
                         icon = { TabIcon(inboxUnread) { Icon(Icons.Filled.Email, null) } },
@@ -149,6 +162,20 @@ class MainActivity : ComponentActivity() {
                         conversationId = entry.arguments?.getString("id").orEmpty(),
                         onBack = { nav.popBackStack() },
                     )
+                }
+
+                composable("work") {
+                    WorkScreen(
+                        work = app.work,
+                        onOpenShipment = { nav.navigate("work/assign/$it") },
+                        onCreateShipment = { nav.navigate("work/new") },
+                    )
+                }
+                composable("work/assign/{id}", arguments = listOf(navArgument("id") { type = NavType.IntType })) { entry ->
+                    AssignScreen(app.work, entry.arguments?.getInt("id") ?: 0, onBack = { nav.popBackStack() })
+                }
+                composable("work/new") {
+                    CreateShipmentScreen(app.work, onBack = { nav.popBackStack() })
                 }
 
                 composable("mail") {

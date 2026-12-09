@@ -19,7 +19,13 @@ data class Session(
     val chatToken: String,
     val dashToken: String?,
     val teamPosition: String?,
-)
+) {
+    /** The part of the team position after the team letter: "1" for T1, "2" for S2. */
+    val rank: String get() = teamPosition?.trim()?.drop(1)?.trim().orEmpty()
+
+    /** Email is for team positions ranked 1 and 2 (T1, T2, S1, S2, …) for now. */
+    val canUseEmail: Boolean get() = rank == "1" || rank == "2"
+}
 
 /**
  * Signs in to both backends with one name and password, keeps the tokens, and signs in again

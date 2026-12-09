@@ -1,12 +1,8 @@
 package com.sevenpi.app.data
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
@@ -34,13 +30,7 @@ data class OutgoingMail(
  * My Emails, through the web dashboard API (/dash/api/my-emails). The server decides whose mailbox it
  * is from the session, and signs in again once if the dashboard token was refused.
  */
-class MailApi(
-    private val http: OkHttpClient,
-    private val sessions: SessionManager,
-    serverUrl: String,
-) {
-    private val base = "$serverUrl/dash/api/my-emails"
-
+class MailApi(private val dash: DashClient) {
     // ---- account ----
 
     suspend fun account(): MailAccount = get(url("account")) { AppJson.decodeFromString(MailAccount.serializer(), it) }
@@ -179,36 +169,10 @@ class MailApi(
 
     // ---- plumbing ----
 
-    /** [path] is either one relative path ("messages/12") or path segments that are escaped one by one. */
-    private fun url(vararg segments: String, query: HttpUrl.Builder.() -> Unit = {}): HttpUrl {
-        val builder = base.toHttpUrl().newBuilder()
-        if (segments.size == 1) builder.addPathSegments(segments[0]) else segments.forEach { builder.addPathSegment(it) }
-        return builder.apply(query).build()
-    }
+    private fun url(vararg segments: String, query: HttpUrl.Builder.() -> Unit = {}): HttpUrl = dash.url("my-emails", *segments, query = query)
 
-    private suspend fun <T> get(url: HttpUrl, parse: (String) -> T): T = call(url, { get() }) { parse(it.body!!.string()) }
+    private suspend fun <T> get(url: HttpUrl, parse: (String) -> T): T = dash.get(url, parse)
 
-    // Response bodies are read inside [read], which is network I/O: keep it off the main thread.
     private suspend fun <T> call(url: HttpUrl, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T =
-        withContext(Dispatchers.IO) { callOnIo(url, setup, read) }
-
-    private suspend fun <T> callOnIo(url: HttpUrl, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T {
-        var session = sessions.current ?: throw ApiException(401, "You're signed out.")
-        if (session.dashToken == null) session = sessions.refreshDash(null) ?: throw notSignedIn()
-        repeat(2) { attempt ->
-            val token = session.dashToken ?: throw notSignedIn()
-            val request = Request.Builder().url(url).bearer(token).setup().build()
-            http.newCall(request).await().use { response ->
-                if (response.code == 401 && attempt == 0) {
-                    session = sessions.refreshDash(token) ?: throw notSignedIn()
-                    return@use
-                }
-                if (!response.isSuccessful) throw response.toApiException()
-                return read(response)
-            }
-        }
-        throw notSignedIn()
-    }
-
-    private fun notSignedIn() = ApiException(401, "Couldn't sign in to My Emails. Try again shortly.")
+        dash.call(url, setup, read)
 }

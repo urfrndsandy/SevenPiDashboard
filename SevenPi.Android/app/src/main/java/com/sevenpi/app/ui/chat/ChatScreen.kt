@@ -1,5 +1,17 @@
 package com.sevenpi.app.ui.chat
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.outlined.EmojiEmotions
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -460,24 +472,65 @@ private fun Composer(
     onAttach: () -> Unit,
     uploading: Boolean,
 ) {
+    // Kept as a TextFieldValue so emoji go in at the cursor; follows [draft] when it's changed elsewhere (sent, restored).
+    var field by remember { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
+    if (field.text != draft) field = TextFieldValue(draft, TextRange(draft.length))
+    var showEmoji by rememberSaveable { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = remember { FocusRequester() }
+
+    fun insert(text: String) {
+        val start = minOf(field.selection.start, field.selection.end)
+        val end = maxOf(field.selection.start, field.selection.end)
+        val updated = field.text.replaceRange(start, end, text)
+        field = TextFieldValue(updated, TextRange(start + text.length))
+        onDraftChanged(updated)
+    }
+
+    BackHandler(enabled = showEmoji) { showEmoji = false }
+
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.navigationBarsPadding().imePadding()) {
             if (uploading) LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom) {
-                IconButton(onClick = onAttach, enabled = !uploading) { Icon(Icons.Filled.AttachFile, "Attach a file") }
+                IconButton(onClick = {
+                    if (showEmoji) {
+                        showEmoji = false
+                        focus.requestFocus()
+                        keyboard?.show()
+                    } else {
+                        keyboard?.hide()
+                        showEmoji = true
+                    }
+                }) {
+                    if (showEmoji) Icon(Icons.Filled.Keyboard, "Show keyboard")
+                    else Icon(Icons.Outlined.EmojiEmotions, "Emoji")
+                }
                 OutlinedTextField(
-                    value = draft,
-                    onValueChange = onDraftChanged,
+                    value = field,
+                    onValueChange = {
+                        field = it
+                        if (it.text != draft) onDraftChanged(it.text)
+                    },
                     placeholder = { Text("Message") },
                     maxLines = 5,
                     shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).focusRequester(focus)
+                        .onFocusChanged { if (it.isFocused && showEmoji) keyboard?.hide() },
+                    interactionSource = remember { MutableInteractionSource() }.also { source ->
+                        // Tapping the box while the emoji panel is open switches back to the keyboard.
+                        LaunchedEffect(source) {
+                            source.interactions.collect { if (it is PressInteraction.Release && showEmoji) { showEmoji = false; keyboard?.show() } }
+                        }
+                    },
                 )
+                IconButton(onClick = onAttach, enabled = !uploading) { Icon(Icons.Filled.AttachFile, "Attach a file") }
                 IconButton(onClick = onSend, enabled = draft.isNotBlank() && !sending) {
                     if (sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     else Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (draft.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            if (showEmoji) EmojiPanel(onPick = ::insert)
         }
     }
 }

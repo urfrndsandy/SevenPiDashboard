@@ -9,7 +9,10 @@ import coil.ImageLoaderFactory
 import com.sevenpi.app.data.ChatApi
 import com.sevenpi.app.data.ChatHubClient
 import com.sevenpi.app.data.ChatRepository
+import com.sevenpi.app.data.DashClient
 import com.sevenpi.app.data.MailApi
+import com.sevenpi.app.data.WorkApi
+import com.sevenpi.app.data.WorkStore
 import com.sevenpi.app.data.MailStore
 import com.sevenpi.app.data.SecureStore
 import com.sevenpi.app.data.SessionManager
@@ -32,6 +35,9 @@ class SevenPiApp : Application(), ImageLoaderFactory {
         private set
     lateinit var mail: MailStore
         private set
+    lateinit var work: WorkStore
+        private set
+    private lateinit var dash: DashClient
     private lateinit var http: OkHttpClient
     private lateinit var hub: ChatHubClient
 
@@ -49,7 +55,9 @@ class SevenPiApp : Application(), ImageLoaderFactory {
         chatApi = ChatApi(http, sessions, serverUrl)
         hub = ChatHubClient(sessions, serverUrl, appScope)
         chat = ChatRepository(chatApi, hub, sessions, appScope, Notifier(this))
-        mail = MailStore(MailApi(http, sessions, serverUrl), sessions, appScope)
+        dash = DashClient(http, sessions, serverUrl)
+        mail = MailStore(MailApi(dash), sessions, appScope)
+        work = WorkStore(WorkApi(dash), appScope)
 
         // Connected while signed in; dropped and cleared at sign-out.
         appScope.launch {
@@ -61,6 +69,7 @@ class SevenPiApp : Application(), ImageLoaderFactory {
                     hub.stop()
                     chat.clear()
                     mail.clear()
+                    work.clear()
                 }
             }
         }
