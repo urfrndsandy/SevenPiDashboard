@@ -87,7 +87,7 @@ data class CreateConversationResponse(val conversationId: String)
 data class MarkReadRequest(val lastMessageId: Long)
 
 @Serializable
-data class ServerMessage(val message: String? = null)
+data class ServerMessage(val message: String? = null, val error: String? = null, val code: String? = null)
 
 // ---- 7Pi web dashboard (/dash/) ----
 

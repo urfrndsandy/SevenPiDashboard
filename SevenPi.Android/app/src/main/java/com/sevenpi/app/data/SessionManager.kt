@@ -53,9 +53,19 @@ class SessionManager(
      * however many requests failed at the same moment. Returns the new session, or null when the
      * saved password no longer works (then the user is signed out).
      */
-    suspend fun refresh(rejectedChatToken: String?): Session? = refreshLock.withLock {
+    suspend fun refresh(rejectedChatToken: String?): Session? =
+        refreshWhen { now -> rejectedChatToken == null || now.chatToken == rejectedChatToken }
+
+    /**
+     * Same as [refresh], for a web dashboard token that was refused (or is missing because the web
+     * sign-in failed at the time).
+     */
+    suspend fun refreshDash(rejectedDashToken: String?): Session? =
+        refreshWhen { now -> now.dashToken == null || now.dashToken == rejectedDashToken }
+
+    private suspend fun refreshWhen(stillStale: (Session) -> Boolean): Session? = refreshLock.withLock {
         val now = _session.value ?: return null
-        if (rejectedChatToken != null && now.chatToken != rejectedChatToken) return now // someone else already refreshed
+        if (!stillStale(now)) return now // someone else already refreshed
         val name = store.get(KEY_NAME)
         val password = store.get(KEY_PASSWORD)
         if (name == null || password == null) {

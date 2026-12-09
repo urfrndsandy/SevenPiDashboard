@@ -49,7 +49,7 @@ class UriRequestBody(
 /** Downloads (once, then reuses) and opens an attachment in another app. Returns an error message or null. */
 suspend fun openAttachment(context: Context, api: ChatApi, message: ChatMessage): String? {
     val id = message.attachmentId ?: return null
-    val safeName = (message.attachmentName ?: "file").replace(Regex("[\\\\/:*?\"<>|]"), "_")
+    val safeName = safeFileName(message.attachmentName)
     val target = File(context.cacheDir, "attachments/$id/$safeName")
     if (!target.exists() || target.length() == 0L) {
         try {
@@ -58,13 +58,23 @@ suspend fun openAttachment(context: Context, api: ChatApi, message: ChatMessage)
             return e.message ?: "Couldn't download the file."
         }
     }
+    return viewFile(context, target, message.attachmentContentType)
+}
+
+/** Characters Android file names can't hold. */
+fun safeFileName(name: String?): String = (name?.ifBlank { null } ?: "file").replace(Regex("[\\\\/:*?\"<>|]"), "_")
+
+/** Opens a downloaded file (under the cache's attachments/ folder) in another app. Returns an error message or null. */
+fun viewFile(context: Context, target: File, contentType: String?): String? {
     val uri = FileProvider.getUriForFile(context, context.packageName + ".files", target)
-    val type = message.attachmentContentType ?: context.contentResolver.getType(uri) ?: "*/*"
+    val type = contentType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(target.extension.lowercase())
+        ?: "*/*"
     val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     return try {
-        context.startActivity(Intent.createChooser(view, safeName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        context.startActivity(Intent.createChooser(view, target.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         null
     } catch (_: ActivityNotFoundException) {
-        "No app on this phone can open $safeName."
+        "No app on this phone can open ${target.name}."
     }
 }

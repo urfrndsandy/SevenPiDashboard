@@ -9,6 +9,8 @@ import coil.ImageLoaderFactory
 import com.sevenpi.app.data.ChatApi
 import com.sevenpi.app.data.ChatHubClient
 import com.sevenpi.app.data.ChatRepository
+import com.sevenpi.app.data.MailApi
+import com.sevenpi.app.data.MailStore
 import com.sevenpi.app.data.SecureStore
 import com.sevenpi.app.data.SessionManager
 import com.sevenpi.app.notify.Notifier
@@ -28,6 +30,8 @@ class SevenPiApp : Application(), ImageLoaderFactory {
         private set
     lateinit var chatApi: ChatApi
         private set
+    lateinit var mail: MailStore
+        private set
     private lateinit var http: OkHttpClient
     private lateinit var hub: ChatHubClient
 
@@ -45,6 +49,7 @@ class SevenPiApp : Application(), ImageLoaderFactory {
         chatApi = ChatApi(http, sessions, serverUrl)
         hub = ChatHubClient(sessions, serverUrl, appScope)
         chat = ChatRepository(chatApi, hub, sessions, appScope, Notifier(this))
+        mail = MailStore(MailApi(http, sessions, serverUrl), sessions, appScope)
 
         // Connected while signed in; dropped and cleared at sign-out.
         appScope.launch {
@@ -55,6 +60,7 @@ class SevenPiApp : Application(), ImageLoaderFactory {
                 } else {
                     hub.stop()
                     chat.clear()
+                    mail.clear()
                 }
             }
         }
@@ -63,6 +69,8 @@ class SevenPiApp : Application(), ImageLoaderFactory {
             override fun onStart(owner: LifecycleOwner) {
                 chat.setAppVisible(true)
                 if (sessions.current != null) hub.start()
+                // New mail since the app was last open (only if the Email tab was used).
+                if (mail.access.value == com.sevenpi.app.data.MailAccess.Ready) mail.refreshAll()
             }
 
             override fun onStop(owner: LifecycleOwner) = chat.setAppVisible(false)

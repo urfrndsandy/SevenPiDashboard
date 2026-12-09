@@ -27,8 +27,11 @@ val JsonMediaType = "application/json; charset=utf-8".toMediaType()
 
 inline fun <reified T> jsonBody(value: T): RequestBody = AppJson.encodeToString(value).toRequestBody(JsonMediaType)
 
-/** Thrown for any non-success HTTP answer; [message] is the server's own text where it sent one. */
-class ApiException(val status: Int, message: String) : IOException(message)
+/**
+ * Thrown for any non-success HTTP answer; [message] is the server's own text where it sent one,
+ * [code] the server's machine-readable reason (e.g. "password_change_required").
+ */
+class ApiException(val status: Int, message: String, val code: String? = null) : IOException(message)
 
 /** Runs an OkHttp call without blocking the calling coroutine; cancelling the coroutine cancels the call. */
 suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
@@ -41,11 +44,19 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation 
     continuation.invokeOnCancellation { runCatching { cancel() } }
 }
 
-/** Reads the error text the server sent ({"message": "..."}), or a plain description of the status. */
-fun Response.errorText(): String {
+/** Builds an [ApiException] from a failed response, keeping the server's text and code. */
+fun Response.toApiException(): ApiException {
     val raw = runCatching { body?.string() }.getOrNull().orEmpty()
-    val serverText = runCatching { AppJson.decodeFromString<ServerMessage>(raw).message }.getOrNull()
-    return serverText?.takeIf { it.isNotBlank() } ?: when (code) {
+    val parsed = runCatching { AppJson.decodeFromString<ServerMessage>(raw) }.getOrNull()
+    val text = (parsed?.error ?: parsed?.message)?.takeIf { it.isNotBlank() } ?: statusText(code)
+    return ApiException(code, text, parsed?.code)
+}
+
+/** Reads the error text the server sent ({"message": "..."} or {"error": "..."}), or a plain description of the status. */
+fun Response.errorText(): String = toApiException().message.orEmpty()
+
+private fun statusText(code: Int): String =
+    when (code) {
         401 -> "Your sign-in has expired. Sign in again."
         403 -> "You don't have access to that."
         404 -> "Not found."
@@ -53,7 +64,6 @@ fun Response.errorText(): String {
         in 500..599 -> "The server had a problem. Try again shortly."
         else -> "Request failed ($code)."
     }
-}
 
 fun Request.Builder.bearer(token: String?): Request.Builder =
     if (token.isNullOrBlank()) this else header("Authorization", "Bearer $token")
