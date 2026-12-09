@@ -2,7 +2,6 @@ package com.sevenpi.app.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -107,7 +106,8 @@ class SessionManager(
         _session.value = null
     }
 
-    private suspend fun authenticate(name: String, password: String): Session = coroutineScope {
+    /** Both sign-ins run on the I/O pool: reading a response body is network I/O, which Android forbids on the main thread. */
+    private suspend fun authenticate(name: String, password: String): Session = withContext(Dispatchers.IO) {
         val dash = async { runCatching { dashSignIn(name, password) }.getOrNull() }
         val chat = chatSignIn(name, password)
         val dashUser = dash.await()

@@ -63,7 +63,8 @@ fun LoginScreen(sessions: SessionManager) {
             } catch (e: IOException) {
                 error = "Can't reach the 7Pi server. Check your internet connection."
             } catch (e: Exception) {
-                error = "Sign-in failed. Try again."
+                // Name the error so an unexpected failure can be traced from a screenshot.
+                error = "Sign-in failed (${e::class.java.simpleName}). Try again."
             } finally {
                 busy = false
             }

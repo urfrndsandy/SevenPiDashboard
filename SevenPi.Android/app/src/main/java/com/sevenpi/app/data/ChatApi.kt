@@ -1,5 +1,7 @@
 package com.sevenpi.app.data
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -80,7 +82,11 @@ class ChatApi(
     private suspend fun <T> call(path: String, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T =
         callUrl(serverUrl + path, setup, read)
 
-    private suspend fun <T> callUrl(url: String, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T {
+    // Response bodies are read inside [read], which is network I/O: keep it off the main thread.
+    private suspend fun <T> callUrl(url: String, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T =
+        withContext(Dispatchers.IO) { callUrlOnIo(url, setup, read) }
+
+    private suspend fun <T> callUrlOnIo(url: String, setup: Request.Builder.() -> Request.Builder, read: (Response) -> T): T {
         var session = sessions.current ?: throw ApiException(401, "You're signed out.")
         repeat(2) { attempt ->
             val request = Request.Builder().url(url).bearer(session.chatToken).setup().build()
