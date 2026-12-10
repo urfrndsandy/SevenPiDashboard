@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon version: bubble outline and the 7/pi mark in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineJoin="round"
+        android:pathData="M42,31H66A13,13 0 0 1 79,44V58A13,13 0 0 1 66,71H47L36,80L37.5,70.2A13,13 0 0 1 29,58V44A13,13 0 0 1 42,31Z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M40.5,43H67.5M53,43L45,61.5M60,43V55Q60,61 66,61" />
+</vector>

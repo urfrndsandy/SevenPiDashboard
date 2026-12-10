@@ -68,3 +68,6 @@ dependencies {
     implementation(libs.rxjava)
     implementation(libs.coil.compose)
 }
+
+// APK files come out as 7Pi-Connect-<version>-<buildType>.apk.
+base.archivesName = "7Pi-Connect-${android.defaultConfig.versionName}"
