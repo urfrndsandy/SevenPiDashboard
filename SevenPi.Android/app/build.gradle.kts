@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,25 +7,46 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Release signing reads keystore.properties (git-ignored, next to settings.gradle.kts):
+//   storeFile=D:/Keys/7pi-connect-upload.jks
+//   storePassword=...
+//   keyAlias=upload
+//   keyPassword=...
+val keystoreProps = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+
 android {
     namespace = "com.sevenpi.app"
-    compileSdk = 35
+    compileSdk = 36
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "com.sevenpi.app"
+        applicationId = "in.sevenpi.connect"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "1.0.0"
 
         // Both backends sit behind the same public name: chat at /, web dashboard API at /dash/.
         buildConfigField("String", "SERVER_URL", "\"https://chat.7pi.in:8443\"")
+        buildConfigField("String", "PRIVACY_POLICY_URL", "\"https://7pi-innovation.com/privacy-policy/\"")
+    }
+
+    signingConfigs {
+        if (keystoreProps.getProperty("storeFile") != null) create("upload") {
+            storeFile = file(keystoreProps.getProperty("storeFile"))
+            storePassword = keystoreProps.getProperty("storePassword")
+            keyAlias = keystoreProps.getProperty("keyAlias")
+            keyPassword = keystoreProps.getProperty("keyPassword")
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("upload")
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

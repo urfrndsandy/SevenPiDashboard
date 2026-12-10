@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
@@ -43,10 +44,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.sevenpi.app.BuildConfig
 import com.sevenpi.app.SevenPiApp
 import com.sevenpi.app.data.ConnectionState
 import com.sevenpi.app.data.Conversation
@@ -69,6 +72,7 @@ fun ConversationsScreen(app: SevenPiApp, onOpen: (String) -> Unit, onNewChat: ()
     var filter by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
 
     LaunchedEffect(Unit) { chat.refreshConversations() }
 
@@ -116,6 +120,11 @@ fun ConversationsScreen(app: SevenPiApp, onOpen: (String) -> Unit, onNewChat: ()
                                 text = { Text("Refresh") },
                                 leadingIcon = { Icon(Icons.Filled.Refresh, null) },
                                 onClick = { menu = false; scope.launch { chat.refreshConversations() } },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Privacy policy") },
+                                leadingIcon = { Icon(Icons.Filled.PrivacyTip, null) },
+                                onClick = { menu = false; uriHandler.openUri(BuildConfig.PRIVACY_POLICY_URL) },
                             )
                             DropdownMenuItem(
                                 text = { Text("Sign out") },
